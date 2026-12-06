@@ -1,0 +1,86 @@
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it } from 'vitest'
+import { cleanupWorkerWorkspace, provisionWorkerWorkspace } from '../src/host/workspace.ts'
+
+const execFileAsync = promisify(execFile)
+
+async function initTempGitRepo(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-swarm-repo-'))
+  await execFileAsync('git', ['init'], { cwd: dir })
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
+  await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: dir })
+  await writeFile(join(dir, 'README.md'), '# test repo\n', 'utf8')
+  await execFileAsync('git', ['add', '.'], { cwd: dir })
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir })
+  return dir
+}
+
+describe('workspace isolation manager', () => {
+  const dirsToClean: string[] = []
+
+  afterEach(async () => {
+    for (const dir of dirsToClean.splice(0)) {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('provisions and cleans up git worktree (share) and isolated clone (branch)', async () => {
+    const repo = await initTempGitRepo()
+    const wsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-ws-'))
+    dirsToClean.push(repo, wsRoot)
+
+    // 1. inherit
+    const inherited = await provisionWorkerWorkspace({
+      mode: 'inherit',
+      baseCwd: repo,
+      sessionId: 'sess-1234',
+      workerName: 'reader',
+      workspaceRootDir: wsRoot,
+    })
+    expect(inherited.workspacePath).toBe(repo)
+
+    // 2. share (git worktree)
+    const shared = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-1234',
+      workerName: 'coder',
+      workspaceRootDir: wsRoot,
+    })
+    expect(shared.workspacePath).not.toBe(repo)
+    expect(existsSync(join(shared.workspacePath, 'README.md'))).toBe(true)
+    expect(shared.gitBranch).toMatch(/^swarm\/sess-1234\/coder-/)
+
+    // Writing in worktree does not dirty parent repo
+    await writeFile(join(shared.workspacePath, 'worker.txt'), 'isolated', 'utf8')
+    expect(existsSync(join(repo, 'worker.txt'))).toBe(false)
+
+    await cleanupWorkerWorkspace({
+      mode: 'share',
+      workspacePath: shared.workspacePath,
+      baseCwd: repo,
+    })
+    expect(existsSync(shared.workspacePath)).toBe(false)
+
+    // 3. branch (isolated clone)
+    const branched = await provisionWorkerWorkspace({
+      mode: 'branch',
+      baseCwd: repo,
+      sessionId: 'sess-1234',
+      workerName: 'exp',
+      workspaceRootDir: wsRoot,
+    })
+    expect(existsSync(join(branched.workspacePath, 'README.md'))).toBe(true)
+    await cleanupWorkerWorkspace({
+      mode: 'branch',
+      workspacePath: branched.workspacePath,
+      baseCwd: repo,
+    })
+    expect(existsSync(branched.workspacePath)).toBe(false)
+  })
+})

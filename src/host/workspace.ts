@@ -1,0 +1,132 @@
+/**
+ * Workspace isolation manager for Swarm workers.
+ *
+ * - `inherit`: shares the parent working directory (read-only researchers / reviewers).
+ * - `share`:   creates a `git worktree` sharing the parent repository's `.git` object store
+ *              (fast, low disk usage, isolated working tree & branch for concurrent edits/builds).
+ * - `branch`:  creates a full independent `git clone --local` with its own `.git` directory.
+ */
+
+import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { mkdir, rm } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join, relative, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import type { SwarmWorkspaceMode } from '../shared/types.ts'
+
+const execFileAsync = promisify(execFile)
+
+export interface ProvisionedWorkspace {
+  readonly mode: SwarmWorkspaceMode
+  /** Working directory for the worker (preserving any repo subdirectory offset). */
+  readonly workspacePath: string
+  /** Root directory of the provisioned worktree or clone (used for cleanup on kill). */
+  readonly provisionedRoot?: string
+  /** Git branch created for this worker, when `share` or `branch`. */
+  readonly gitBranch?: string
+}
+
+async function runGit(args: readonly string[], cwd: string): Promise<string> {
+  const { stdout } = await execFileAsync('git', [...args], {
+    cwd,
+    maxBuffer: 4 * 1024 * 1024,
+  })
+  return stdout.trim()
+}
+
+export async function findGitRepoRoot(cwd: string): Promise<string | undefined> {
+  try {
+    const top = await runGit(['rev-parse', '--show-toplevel'], cwd)
+    return top === '' ? undefined : top
+  } catch {
+    return undefined
+  }
+}
+
+function sanitizeSegment(input: string): string {
+  return input.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 32) || 'swarm'
+}
+
+export function defaultWorkspaceBaseDir(): string {
+  const dshHome = process.env.DSH_HOME?.trim()
+  if (dshHome) return join(dshHome, 'swarm-workspaces')
+  return join(homedir(), '.dsh', 'swarm-workspaces')
+}
+
+export async function provisionWorkerWorkspace(options: {
+  readonly mode: SwarmWorkspaceMode
+  readonly baseCwd: string
+  readonly sessionId: string
+  readonly workerName: string
+  readonly workspaceRootDir?: string
+}): Promise<ProvisionedWorkspace> {
+  const { mode, baseCwd, sessionId, workerName } = options
+  if (mode === 'inherit') {
+    return { mode: 'inherit', workspacePath: baseCwd }
+  }
+
+  const repoRoot = await findGitRepoRoot(baseCwd)
+  if (repoRoot === undefined) {
+    throw new Error(
+      `Workspace mode "${mode}" requires a Git repository, but "${baseCwd}" is not inside a Git repo. Use workspace="inherit" instead.`,
+    )
+  }
+
+  const subPath = relative(repoRoot, resolve(baseCwd))
+  const sessionSeg = sanitizeSegment(sessionId.slice(0, 12))
+  const suffix = randomBytes(3).toString('hex')
+  const baseDir = options.workspaceRootDir ?? defaultWorkspaceBaseDir()
+  const targetRoot = join(baseDir, sessionSeg, `${workerName}-${suffix}`)
+  const branchName = `swarm/${sessionSeg}/${workerName}-${suffix}`
+
+  await mkdir(join(baseDir, sessionSeg), { recursive: true })
+
+  if (mode === 'share') {
+    await runGit(['worktree', 'add', '-b', branchName, targetRoot, 'HEAD'], repoRoot)
+  } else {
+    // Isolated clone (`branch`)
+    await runGit(['clone', '--local', '--no-hardlinks', repoRoot, targetRoot], repoRoot)
+    await runGit(['checkout', '-b', branchName], targetRoot)
+  }
+
+  const workspacePath = subPath && !subPath.startsWith('..') ? join(targetRoot, subPath) : targetRoot
+  return {
+    mode,
+    workspacePath,
+    provisionedRoot: targetRoot,
+    gitBranch: branchName,
+  }
+}
+
+export async function cleanupWorkerWorkspace(options: {
+  readonly mode: SwarmWorkspaceMode
+  readonly workspacePath: string
+  readonly baseCwd: string
+}): Promise<void> {
+  const { mode, workspacePath, baseCwd } = options
+  if (mode === 'inherit') return
+
+  if (mode === 'share') {
+    const repoRoot = await findGitRepoRoot(baseCwd)
+    const workerRepoRoot = (await findGitRepoRoot(workspacePath)) ?? workspacePath
+    if (repoRoot !== undefined) {
+      try {
+        await runGit(['worktree', 'remove', '--force', workerRepoRoot], repoRoot)
+        await runGit(['worktree', 'prune'], repoRoot).catch(() => undefined)
+        return
+      } catch {
+        // Fall back to direct filesystem removal + prune
+      }
+    }
+    await rm(workerRepoRoot, { recursive: true, force: true }).catch(() => undefined)
+    if (repoRoot !== undefined) {
+      await runGit(['worktree', 'prune'], repoRoot).catch(() => undefined)
+    }
+    return
+  }
+
+  // `branch`: remove independent clone directory
+  const workerRepoRoot = (await findGitRepoRoot(workspacePath)) ?? workspacePath
+  await rm(workerRepoRoot, { recursive: true, force: true }).catch(() => undefined)
+}

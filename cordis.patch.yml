@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-plugin-swarm
+      name: dsh-plugin-swarm
+      config:
+        maxLiveWorkers: 10
+        autoOpenBoard: true
+        enableWorkspaces: true
