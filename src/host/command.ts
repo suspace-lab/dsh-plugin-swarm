@@ -41,11 +41,12 @@ export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): 
             return { kind: 'success', text: 'Swarm is not active in this session yet. Run `/swarm <goal>` to start one.' }
           }
           const lines = view.members.map(m =>
-            `- @${m.name} (${m.role}) [${m.state}] model=${m.modelLabel} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''}`,
+            `- @${m.name} (${m.role}) [${m.state}] model=${m.modelLabel} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} unread=${m.unread}`,
           )
+          const stallLine = view.stallWarning ? `\nWarning: ${view.stallWarning}` : ''
           return {
             kind: 'success',
-            text: `Swarm "${view.title}" — ${view.liveWorkers}/${view.maxLiveWorkers} live workers:\n${lines.join('\n')}`,
+            text: `Swarm "${view.title}" — ${view.liveWorkers}/${view.maxLiveWorkers} live workers (head #${view.head}, ${view.totalPosts} posts):\n${lines.join('\n')}${stallLine}`,
           }
         }
 
@@ -62,8 +63,8 @@ export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): 
           `[Swarm Mode Activated — "${view.title}"]`,
           'The user invoked `/swarm` with the following goal. Act as `@coordinator`:',
           '1. Set a concise swarm title with `swarm({ action: "title", title: "..." })`.',
-          '2. Spawn focused workers with `swarm({ action: "add", name, brief, workspace: "share"|"inherit", ... })`.',
-          '3. Coordinate through the shared message board using `swarm_post` with `@mentions`.',
+          '2. Spawn focused workers with `swarm({ action: "add", name, brief, workspace: "share"|"inherit", ... })` (note: `share` starts from `HEAD`).',
+          '3. Coordinate through the shared board using `swarm_post` with `@mentions` (or shard group prefixes like `@coder`), read full history with `swarm_read({ since })`, and block for replies with `swarm_wait({ since })` instead of polling.',
           '',
           `User goal:\n${input}`,
         ].join('\n')

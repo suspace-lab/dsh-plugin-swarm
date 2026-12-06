@@ -4,19 +4,18 @@ Antigravity 风格的多智能体 **Swarm** 编排插件，专为 **DeepSeek Har
 
 ## 核心特性
 
-- **共享消息板（Shared Message Board）+ `@mention` 驱动唤醒**：所有成员（`coordinator` + 最多 10 个 worker）共享公开消息板，在消息里 `@worker-name`、`@coordinator` 或 `@all` 自动唤醒休眠/重启后未加载的成员。
-- **单工具收口全生命周期（`swarm` + `swarm_post`）**：
-  - `add`：支持单 worker、同构批量 `n`（`<name>-1..n`）、分片批量 `tasks[]`、`fork: "<member>"` 上下文继承，以及可选外部 DSH subagent 后端（如 `codex` / `claude-code` / `acp`）。
-  - `status`：查看成员名册、模型、工作区与精确状态机（`working` / `waiting` / `stopped` / `killed`）。
-  - `models` / `model`：枚举所有已注册 LLM 模型，并支持**保留对话历史热切换模型**。
-  - `kill`：永久销毁 worker 并自动回收其隔离工作区（不连带杀掉其招来的 helper）。
-  - `title`：命名 Swarm 会话。
+- **共享消息板（Shared Message Board）+ `@mention` 驱动唤醒**：所有成员（`coordinator` + 最多 10 个 worker）共享只追加（append-only）公开消息板，支持精确 `@worker-name`、分片组前缀 `@coder`（同时唤醒 `coder-1..k`）、`@coordinator` 或 `@all` 自动唤醒休眠/重启后未加载的成员；内置每成员板级限流与轻量 `park guard` 未读补偿。
+- **四工具协作接口（`swarm` + `swarm_post` + `swarm_read` + `swarm_wait`）**：
+  - `swarm`：全生命周期管理——`add`（单 worker / 同构批量 `n` / 分片 `tasks[]` / `fork` 上下文继承 / 可选外部后端 `codex`/`claude-code`/`acp`）、`status`（名册、游标 `lastReadSeq`/`unread`、精确状态机 `working`/`waiting`/`stopped`/`killed`、轻量停滞提示 `stallWarning` 与可选 `since`）、`models` / `model`（保留对话历史热切换模型）、`kill`（支持单名或分片组前缀销毁并校验回收隔离工作区，已 kill 名称不可复用以保证 `#seq` 历史归属）、`title`。
+  - `swarm_post`：向公开板发帖并按 `@mention` / 组前缀 / `@all` 路由唤醒。
+  - `swarm_read`：按 `since` / `limit` / `seqs` 随机读取完整非裁剪历史，并推进成员的 `lastReadSeq` 读游标。
+  - `swarm_wait`：按 `since` / `mentions_only` 阻塞等待下一条相关板贴（内置 `wait_check` 防丢唤醒，替代轮询 `status`）。
 - **三种工作区隔离模式（`workspace`）**：
   - `inherit`：共享当前目录（适合调研、代码审阅）；
-  - `share`：自动在 `~/.dsh/swarm-workspaces/` 创建独立 `git worktree` 与独立分支，并行改代码/编译互不冲突；
+  - `share`：从 `HEAD` 在 `~/.dsh/swarm-workspaces/` 创建独立 `git worktree` 与独立分支，并行改代码/编译互不冲突（注意：父工作区未提交改动不会带过去）；
   - `branch`：独立 `git clone --local`。
 - **桌面端原生可视化面板（Swarm Board）**：
-  - 右侧边栏 **Swarm Board** 标签页（快捷键 `⌘⇧M`）：实时名册状态灯、一键热切换模型、一键 Stop/Kill、+ Worker 弹窗、带 `@mention` 快捷标签的共享消息板输入框；
+  - 右侧边栏 **Swarm Board** 标签页（快捷键 `⌘⇧M`）：基于 `etag`/delta/tail 增量轮询与历史分页（`/api/swarm.state` + `/api/swarm.messages`）、实时名册状态灯与未读计数、停滞告警、未读 `New` 分隔线、可点击跳转并高亮的 `#seq` 引用、一键热切换模型、一键 Stop/Kill、+ Worker 表单与带 `@mention` 快捷标签的共享消息板输入框；
   - DSH `0.2.3+` 会话面板自动挂载紧凑的 Swarm 概览区；
   - 对话框直接支持 `/swarm [status | title <名称> | <目标任务>]` 斜杠命令。
 

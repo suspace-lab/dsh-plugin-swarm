@@ -5,6 +5,8 @@
 
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed'
 
+export type SwarmWakeMode = 'mentions' | 'anything' | 'working'
+
 export type SwarmWorkspaceMode = 'inherit' | 'share' | 'branch'
 
 export interface SwarmModelRef {
@@ -49,6 +51,14 @@ export interface SwarmMemberRecord {
   readonly killed: boolean
   readonly createdAt: number
   readonly killedAt?: number
+  /** Highest board sequence number this member has read or been briefed up to. */
+  readonly lastReadSeq?: number
+  /** Highest board sequence number for which park-guard already nudged this member. */
+  readonly lastNudgedSeq?: number
+  /** Board sequence number this member is currently parked on via `swarm_wait`. */
+  readonly waitSince?: number
+  /** Current wake mode (`mentions`, `anything`, or `working`). */
+  readonly wakeMode?: SwarmWakeMode
 }
 
 export interface SwarmMemberView extends Omit<SwarmMemberRecord, 'killed'> {
@@ -56,6 +66,12 @@ export interface SwarmMemberView extends Omit<SwarmMemberRecord, 'killed'> {
   readonly state: SwarmMemberState
   /** Human-readable model label (`provider/model` or `default`). */
   readonly modelLabel: string
+  /** Count of unread posts after `lastReadSeq`. */
+  readonly unread: number
+  /** Total posts authored by this member. */
+  readonly postCount: number
+  /** Sequence number of this member's latest post, if any. */
+  readonly lastPostSeq?: number
 }
 
 export type SwarmPostKind = 'message' | 'brief' | 'system' | 'model-switch' | 'kill'
@@ -86,9 +102,39 @@ export interface SwarmView {
   readonly title: string
   readonly maxLiveWorkers: number
   readonly liveWorkers: number
+  /** Highest board sequence number currently on the board (0 when empty). */
+  readonly head: number
+  /** Total posts stored in the full append-only board history. */
+  readonly totalPosts: number
+  /** Stable digest for conditional/incremental polling. */
+  readonly etag?: string
+  /** True when `posts` contains only incremental posts appended after `since`. */
+  readonly delta?: boolean
+  /** The `since` sequence number used to produce a delta response. */
+  readonly since?: number
+  /** Offset of `posts[0]` within the full board history when windowed via `tail`. */
+  readonly postsOffset?: number
+  /** Lightweight stall hint when live workers are all idle with unresolved board activity. */
+  readonly stallWarning?: string
   readonly members: readonly SwarmMemberView[]
   readonly posts: readonly SwarmBoardPost[]
   readonly availableModels?: readonly SwarmModelOption[]
+}
+
+export interface SwarmUnchangedView {
+  readonly sessionId: string
+  readonly unchanged: true
+  readonly etag: string
+}
+
+export type SwarmStatePayload = SwarmView | SwarmUnchangedView
+
+export interface SwarmMessagesPage {
+  readonly sessionId: string
+  readonly totalPosts: number
+  readonly offset: number
+  readonly beforeSeq?: number
+  readonly posts: readonly SwarmBoardPost[]
 }
 
 export interface SwarmPluginConfig {
@@ -100,8 +146,10 @@ export interface SwarmPluginConfig {
   readonly defaultSpawnProvider?: string
   /** Default subagent backend provider for forked workers. Defaults to `fork`. */
   readonly defaultForkProvider?: string
-  /** Maximum board messages retained in the session projection. Defaults to 300. */
+  /** Maximum board messages included in the wire projection / default tail view. Defaults to 300. */
   readonly maxBoardPosts?: number
+  /** Maximum board posts per non-user member per 60 seconds (0 disables rate limiting). Defaults to 30. */
+  readonly rateLimitPerMinute?: number
 }
 
 /** HTTP API request/response payloads for Desktop & WebUI client <-> host communication. */

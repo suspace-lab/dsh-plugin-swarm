@@ -9,6 +9,7 @@
 
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
@@ -103,9 +104,9 @@ export async function cleanupWorkerWorkspace(options: {
   readonly mode: SwarmWorkspaceMode
   readonly workspacePath: string
   readonly baseCwd: string
-}): Promise<void> {
+}): Promise<boolean> {
   const { mode, workspacePath, baseCwd } = options
-  if (mode === 'inherit') return
+  if (mode === 'inherit') return false
 
   if (mode === 'share') {
     const repoRoot = await findGitRepoRoot(baseCwd)
@@ -114,7 +115,7 @@ export async function cleanupWorkerWorkspace(options: {
       try {
         await runGit(['worktree', 'remove', '--force', workerRepoRoot], repoRoot)
         await runGit(['worktree', 'prune'], repoRoot).catch(() => undefined)
-        return
+        return !existsSync(workerRepoRoot)
       } catch {
         // Fall back to direct filesystem removal + prune
       }
@@ -123,10 +124,11 @@ export async function cleanupWorkerWorkspace(options: {
     if (repoRoot !== undefined) {
       await runGit(['worktree', 'prune'], repoRoot).catch(() => undefined)
     }
-    return
+    return !existsSync(workerRepoRoot)
   }
 
   // `branch`: remove independent clone directory
   const workerRepoRoot = (await findGitRepoRoot(workspacePath)) ?? workspacePath
   await rm(workerRepoRoot, { recursive: true, force: true }).catch(() => undefined)
+  return !existsSync(workerRepoRoot)
 }

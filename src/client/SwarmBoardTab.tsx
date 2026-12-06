@@ -1,175 +1,226 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  SwarmBoardPost,
-  SwarmMemberView,
-  SwarmView,
-  SwarmWorkspaceMode,
-} from '../shared/types.ts'
-import { fetchSwarmState, postSwarmAction } from './api.ts'
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import type { SwarmBoardPost, SwarmMemberView, SwarmView } from '../shared/types.ts'
+import { postSwarmAction } from './api.ts'
+import { AddWorkerSheet, type AddWorkerRequest } from './AddWorkerSheet.tsx'
+import { BoardFeed } from './BoardFeed.tsx'
+import { Composer, type ComposerHandle } from './Composer.tsx'
+import { MemberRoster } from './MemberRoster.tsx'
+import { Avatar, Icon, cx } from './ui.tsx'
+import { useNow, useSwarmState } from './useSwarmState.ts'
 
 export interface SwarmBoardTabProps {
   readonly sessionId: string
 }
 
-function formatTime(ts: number): string {
-  try {
-    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-  } catch {
-    return ''
-  }
+const UI_PREFS_KEY = 'dsh-swarm-ui-prefs'
+
+interface UiPrefs {
+  readonly rosterCollapsed: boolean
+  readonly showEvents: boolean
 }
 
-function renderWithMentions(content: string): React.ReactNode {
-  const parts = content.split(/(@[a-z0-9][a-z0-9_-]{0,23})/g)
-  return parts.map((part, idx) => (
-    part.startsWith('@')
-      ? <span key={idx} className="dsh-swarm-mention">{part}</span>
-      : <React.Fragment key={idx}>{part}</React.Fragment>
-  ))
+function readPrefs(): UiPrefs {
+  try {
+    const raw = globalThis.localStorage?.getItem(UI_PREFS_KEY)
+    if (raw) return { rosterCollapsed: false, showEvents: true, ...(JSON.parse(raw) as Partial<UiPrefs>) }
+  } catch { /* ignore */ }
+  return { rosterCollapsed: false, showEvents: true }
+}
+
+function writePrefs(p: UiPrefs): void {
+  try { globalThis.localStorage?.setItem(UI_PREFS_KEY, JSON.stringify(p)) } catch { /* ignore */ }
+}
+
+function StatusSummary({ members }: { readonly members: readonly SwarmMemberView[] }): React.ReactElement {
+  const counts = { working: 0, waiting: 0, stopped: 0 }
+  for (const m of members) {
+    if (m.state === 'working') counts.working += 1
+    else if (m.state === 'waiting') counts.waiting += 1
+    else if (m.state === 'stopped') counts.stopped += 1
+  }
+  return (
+    <span className="sw-summary">
+      {counts.working > 0 && <span className="sw-summary-item" data-state="working"><i />{counts.working} working</span>}
+      {counts.waiting > 0 && <span className="sw-summary-item" data-state="waiting"><i />{counts.waiting} idle</span>}
+      {counts.stopped > 0 && <span className="sw-summary-item" data-state="stopped"><i />{counts.stopped} stopped</span>}
+      {counts.working + counts.waiting + counts.stopped === 0 && <span className="sw-muted">No members yet</span>}
+    </span>
+  )
+}
+
+function CapacityMeter({ used, max }: { readonly used: number; readonly max: number }): React.ReactElement {
+  const pct = max > 0 ? Math.min(1, used / max) : 0
+  const r = 7
+  const c = 2 * Math.PI * r
+  return (
+    <span className="sw-capacity" title={`${used} of ${max} worker slots in use`} data-full={pct >= 1 ? 'true' : undefined}>
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <circle cx="9" cy="9" r={r} className="sw-capacity-track" />
+        <circle
+          cx="9"
+          cy="9"
+          r={r}
+          className="sw-capacity-fill"
+          strokeDasharray={`${c * pct} ${c}`}
+          transform="rotate(-90 9 9)"
+        />
+      </svg>
+      {used}/{max}
+    </span>
+  )
+}
+
+function EditableTitle({ title, onRename }: { readonly title: string; readonly onRename: (t: string) => void }): React.ReactElement {
+  const [editing, setEditing] = useState(false)
+  const [value, setValue] = useState(title)
+  useEffect(() => { if (!editing) setValue(title) }, [title, editing])
+
+  if (!editing) {
+    return (
+      <h3 className="sw-title" title={`${title} — double-click to rename`} onDoubleClick={() => { setEditing(true) }}>
+        {title}
+      </h3>
+    )
+  }
+  const commit = (): void => {
+    setEditing(false)
+    const next = value.trim()
+    if (next && next !== title) onRename(next)
+  }
+  return (
+    <input
+      className="sw-title-input"
+      autoFocus
+      value={value}
+      onChange={e => { setValue(e.target.value) }}
+      onBlur={commit}
+      onKeyDown={e => {
+        if (e.key === 'Enter') { e.preventDefault(); commit() }
+        if (e.key === 'Escape') { e.preventDefault(); setEditing(false) }
+      }}
+    />
+  )
 }
 
 export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactElement {
-  const [view, setView] = useState<SwarmView | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [showAddForm, setShowAddForm] = useState(false)
+  const { view, error, refreshing, loadingEarlier, refresh, applyView, loadEarlier, setError } = useSwarmState(sessionId)
+  const now = useNow()
+
+  const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
+  const [showAdd, setShowAdd] = useState(false)
   const [filterMember, setFilterMember] = useState<string | null>(null)
+  const [search, setSearch] = useState('')
+  const [prefs, setPrefs] = useState<UiPrefs>(readPrefs)
+  const deferredSearch = useDeferredValue(search.trim())
+  const composerRef = useRef<ComposerHandle | null>(null)
+  const searchRef = useRef<HTMLInputElement | null>(null)
 
-  // Add-worker form state
-  const [workerName, setWorkerName] = useState('')
-  const [workerBrief, setWorkerBrief] = useState('')
-  const [workerWorkspace, setWorkerWorkspace] = useState<SwarmWorkspaceMode>('inherit')
-  const [workerModel, setWorkerModel] = useState('')
-  const [workerFork, setWorkerFork] = useState('')
-
-  // Board composer state
-  const [draft, setDraft] = useState('')
-  const boardEndRef = useRef<HTMLDivElement | null>(null)
-  const lastPostCountRef = useRef(0)
-
-  const refresh = useCallback(async (includeModels = false) => {
-    try {
-      const next = await fetchSwarmState(sessionId, includeModels)
-      setView(prev => ({
-        ...next,
-        availableModels: next.availableModels ?? prev?.availableModels,
-      }))
-      setError(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [sessionId])
-
-  useEffect(() => {
-    void refresh(true)
-    const timer = setInterval(() => {
-      void refresh(false)
-    }, 1500)
-    return () => { clearInterval(timer) }
-  }, [refresh])
-
-  useEffect(() => {
-    const count = view?.posts.length ?? 0
-    if (count > lastPostCountRef.current) {
-      lastPostCountRef.current = count
-      boardEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-    }
-  }, [view?.posts.length])
-
-  const activeMembers = useMemo(
-    () => (view?.members ?? []).filter(m => m.state !== 'killed'),
-    [view?.members],
-  )
-
-  const visiblePosts = useMemo((): readonly SwarmBoardPost[] => {
-    const posts = view?.posts ?? []
-    if (!filterMember) return posts
-    return posts.filter(p => p.author === filterMember || p.mentions.includes(filterMember))
-  }, [view?.posts, filterMember])
-
-  const runAction = useCallback(async (fn: () => Promise<SwarmView>) => {
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await fn()
-      setView(prev => ({
-        ...next,
-        availableModels: next.availableModels ?? prev?.availableModels,
-      }))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
+  const updatePrefs = useCallback((patch: Partial<UiPrefs>) => {
+    setPrefs(prev => {
+      const next = { ...prev, ...patch }
+      writePrefs(next)
+      return next
+    })
   }, [])
 
-  const handleEnable = () => {
-    void runAction(() => postSwarmAction({ sessionId, action: 'enable' }))
-  }
-
-  const handleAddWorker = (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!workerName.trim() || !workerBrief.trim()) return
-    void runAction(async () => {
-      const next = await postSwarmAction({
-        sessionId,
-        action: 'add',
-        name: workerName.trim(),
-        brief: workerBrief.trim(),
-        workspace: workerWorkspace,
-        ...(workerModel ? { model: workerModel } : {}),
-        ...(workerFork ? { fork: workerFork } : {}),
+  /** Run a host action, tracking pending state per key; returns success. */
+  const runAction = useCallback(async (key: string, fn: () => Promise<SwarmView>): Promise<boolean> => {
+    setPending(prev => new Set(prev).add(key))
+    setError(null)
+    try {
+      applyView(await fn())
+      return true
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      return false
+    } finally {
+      setPending(prev => {
+        const next = new Set(prev)
+        next.delete(key)
+        return next
       })
-      setWorkerName('')
-      setWorkerBrief('')
-      setWorkerFork('')
-      setShowAddForm(false)
-      return next
-    })
-  }
+    }
+  }, [applyView, setError])
 
-  const handleSendPost = () => {
-    const content = draft.trim()
-    if (!content) return
-    void runAction(async () => {
-      const next = await postSwarmAction({ sessionId, action: 'post', content })
-      setDraft('')
-      return next
-    })
-  }
+  const members = view?.members ?? []
+  const activeMembers = useMemo(() => members.filter(m => m.state !== 'killed'), [members])
+  const models = view?.availableModels ?? []
 
-  const handleSwitchModel = (member: SwarmMemberView, nextModel: string) => {
-    if (!nextModel || nextModel === member.modelLabel) return
-    void runAction(() => postSwarmAction({
+  const visiblePosts = useMemo((): readonly SwarmBoardPost[] => {
+    let posts = view?.posts ?? []
+    if (!prefs.showEvents) posts = posts.filter(p => p.kind === 'message' || p.kind === 'brief')
+    if (filterMember) posts = posts.filter(p => p.author === filterMember || p.mentions.includes(filterMember))
+    if (deferredSearch) {
+      const q = deferredSearch.toLowerCase()
+      posts = posts.filter(p => p.content.toLowerCase().includes(q) || p.author.toLowerCase().includes(q))
+    }
+    return posts
+  }, [view?.posts, filterMember, deferredSearch, prefs.showEvents])
+
+  // Global shortcuts inside the board: "/" focuses search, Esc clears filters.
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = rootRef.current
+    if (!el) return
+    const onKey = (e: KeyboardEvent): void => {
+      const target = e.target as HTMLElement | null
+      const typing = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+      if (e.key === '/' && !typing) { e.preventDefault(); searchRef.current?.focus() }
+      if (e.key === 'Escape' && !showAdd) {
+        if (target === searchRef.current && search) { setSearch(''); return }
+        if (filterMember) setFilterMember(null)
+      }
+    }
+    el.addEventListener('keydown', onKey)
+    return () => { el.removeEventListener('keydown', onKey) }
+  }, [search, filterMember, showAdd])
+
+  const handleMention = useCallback((name: string) => { composerRef.current?.insertMention(name) }, [])
+  const handleFilter = useCallback((name: string | null) => { setFilterMember(name) }, [])
+  const handleKill = useCallback((name: string) => {
+    void runAction(name, () => postSwarmAction({ sessionId, action: 'kill', name }))
+  }, [runAction, sessionId])
+  const handleInterrupt = useCallback((name: string) => {
+    void runAction(name, () => postSwarmAction({ sessionId, action: 'interrupt', name }))
+  }, [runAction, sessionId])
+  const handleModel = useCallback((member: SwarmMemberView, model: string) => {
+    if (!model || model === member.modelLabel) return
+    void runAction(member.name, () => postSwarmAction({
       sessionId,
       action: 'model',
       name: member.name,
-      model: nextModel,
+      model,
       reason: 'Switched from Swarm Board UI',
     }))
-  }
+  }, [runAction, sessionId])
+  const handleSend = useCallback(
+    (content: string) => runAction('post', () => postSwarmAction({ sessionId, action: 'post', content })),
+    [runAction, sessionId],
+  )
+  const handleAdd = useCallback(
+    (req: AddWorkerRequest) => runAction('add', () => postSwarmAction({ sessionId, action: 'add', ...req })),
+    [runAction, sessionId],
+  )
+  const handleRename = useCallback((title: string) => {
+    void runAction('title', () => postSwarmAction({ sessionId, action: 'title', title }))
+  }, [runAction, sessionId])
 
-  const handleKill = (name: string) => {
-    void runAction(() => postSwarmAction({ sessionId, action: 'kill', name }))
-  }
+  const composerMembers = useMemo(
+    () => activeMembers.map(m => ({ name: m.name, role: m.role })),
+    [activeMembers],
+  )
 
-  const handleInterrupt = (name: string) => {
-    void runAction(() => postSwarmAction({ sessionId, action: 'interrupt', name }))
-  }
-
-  const insertMention = (name: string) => {
-    setDraft(prev => {
-      const prefix = prev.length === 0 || prev.endsWith(' ') ? prev : `${prev} `
-      return `${prefix}@${name} `
-    })
-  }
+  /* ---------------------------------- states ---------------------------------- */
 
   if (!view) {
     return (
-      <div className="dsh-swarm-root">
-        <div className="dsh-swarm-empty">
-          <span>Loading Swarm Board…</span>
-          {error && <div className="dsh-swarm-error">{error}</div>}
+      <div className="sw-root" ref={rootRef}>
+        <div className="sw-skeleton">
+          <div className="sw-skel sw-skel-title" />
+          <div className="sw-skel sw-skel-row" />
+          <div className="sw-skel sw-skel-row" />
+          <div className="sw-skel sw-skel-block" />
+          {error && <div className="sw-banner sw-banner-error"><Icon.Alert />{error}</div>}
         </div>
       </div>
     )
@@ -177,292 +228,168 @@ export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactEle
 
   if (!view.active) {
     return (
-      <div className="dsh-swarm-root">
-        <div className="dsh-swarm-empty">
-          <h3 style={{ margin: 0, fontSize: 15 }}>Swarm Message Board</h3>
-          <p style={{ margin: 0, fontSize: 12.5 }}>
-            Coordinate multiple parallel agents on a shared board with <code>@mention</code> wakeups,
-            git worktree isolation, and hot model switching.
+      <div className="sw-root" ref={rootRef}>
+        <div className="sw-hero">
+          <span className="sw-hero-icon"><Icon.Swarm size={26} /></span>
+          <h3 className="sw-hero-title">Swarm Board</h3>
+          <p className="sw-hero-text">
+            Run parallel agents on a shared board — <code>@mention</code> wakeups, git worktree isolation
+            and hot model switching.
           </p>
           <button
             type="button"
-            className="dsh-swarm-btn dsh-swarm-btn-primary"
-            disabled={busy}
-            onClick={handleEnable}
+            className="sw-btn sw-btn-primary sw-btn-lg"
+            disabled={pending.has('enable')}
+            onClick={() => { void runAction('enable', () => postSwarmAction({ sessionId, action: 'enable' })) }}
           >
-            Start Swarm in This Session
+            {pending.has('enable') ? 'Starting…' : 'Start a swarm'}
           </button>
-          <span style={{ fontSize: 11, opacity: 0.7 }}>
-            Or type <code>/swarm &lt;goal&gt;</code> in chat
-          </span>
+          <span className="sw-muted sw-small">or type <code>/swarm &lt;goal&gt;</code> in chat</span>
+          {error && <div className="sw-banner sw-banner-error"><Icon.Alert />{error}</div>}
         </div>
       </div>
     )
   }
 
-  const models = view.availableModels ?? []
+  const remainingSlots = Math.max(0, view.maxLiveWorkers - view.liveWorkers)
+  const filterKey = `${filterMember ?? ''}|${deferredSearch}|${prefs.showEvents ? 1 : 0}`
+  const filtering = !!filterMember || !!deferredSearch
 
   return (
-    <div className="dsh-swarm-root">
-      <div className="dsh-swarm-header">
-        <div className="dsh-swarm-title-group">
-          <h3 className="dsh-swarm-title" title={view.title}>{view.title}</h3>
-          <span className="dsh-swarm-badge">
-            {view.liveWorkers}/{view.maxLiveWorkers} workers
-          </span>
+    <div className="sw-root" ref={rootRef}>
+      {/* Header */}
+      <header className="sw-header">
+        <span className="sw-header-icon"><Icon.Swarm size={16} /></span>
+        <div className="sw-header-main">
+          <EditableTitle title={view.title} onRename={handleRename} />
+          <StatusSummary members={activeMembers} />
         </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <button
-            type="button"
-            className="dsh-swarm-btn dsh-swarm-btn-primary"
-            onClick={() => { setShowAddForm(v => !v) }}
-          >
-            {showAddForm ? 'Close' : '+ Worker'}
-          </button>
-          <button
-            type="button"
-            className="dsh-swarm-btn"
-            onClick={() => { void refresh(true) }}
-            title="Refresh"
-          >
-            ↻
+        <CapacityMeter used={view.liveWorkers} max={view.maxLiveWorkers} />
+        <button
+          type="button"
+          className={cx('sw-icon-btn', refreshing && 'is-spinning')}
+          title="Refresh (reloads model list)"
+          aria-label="Refresh"
+          onClick={() => { void refresh(true) }}
+        >
+          <Icon.Refresh />
+        </button>
+        <button
+          type="button"
+          className="sw-icon-btn sw-add-btn"
+          disabled={remainingSlots === 0 && !showAdd}
+          title={showAdd ? 'Close' : remainingSlots === 0 ? 'Worker limit reached' : 'Add a worker'}
+          aria-label="Add worker"
+          onClick={() => { setShowAdd(v => !v) }}
+          aria-expanded={showAdd}
+        >
+          <Icon.Plus size={14} />
+        </button>
+      </header>
+
+      {error && (
+        <div className="sw-banner sw-banner-error" role="alert">
+          <Icon.Alert />
+          <span className="sw-banner-text">{error}</span>
+          <button type="button" className="sw-icon-btn" aria-label="Dismiss" onClick={() => { setError(null) }}>
+            <Icon.X size={12} />
           </button>
         </div>
-      </div>
-
-      {error && <div className="dsh-swarm-error">{error}</div>}
-
-      {showAddForm && (
-        <form className="dsh-swarm-form" onSubmit={handleAddWorker}>
-          <div className="dsh-swarm-form-row">
-            <input
-              className="dsh-swarm-input"
-              placeholder="Worker name (e.g. api-dev)"
-              value={workerName}
-              onChange={e => { setWorkerName(e.target.value.toLowerCase()) }}
-              required
-            />
-            <select
-              className="dsh-swarm-input"
-              value={workerWorkspace}
-              onChange={e => { setWorkerWorkspace(e.target.value as SwarmWorkspaceMode) }}
-            >
-              <option value="inherit">workspace: inherit (shared)</option>
-              <option value="share">workspace: share (git worktree)</option>
-              <option value="branch">workspace: branch (git clone)</option>
-            </select>
-          </div>
-          <div className="dsh-swarm-form-row">
-            <select
-              className="dsh-swarm-input"
-              value={workerModel}
-              onChange={e => { setWorkerModel(e.target.value) }}
-            >
-              <option value="">model: inherit coordinator</option>
-              {models.map(m => (
-                <option key={m.display} value={m.display}>{m.display}</option>
-              ))}
-            </select>
-            <select
-              className="dsh-swarm-input"
-              value={workerFork}
-              onChange={e => { setWorkerFork(e.target.value) }}
-            >
-              <option value="">context: fresh conversation</option>
-              {activeMembers.map(m => (
-                <option key={m.name} value={m.name}>fork from @{m.name}</option>
-              ))}
-            </select>
-          </div>
-          <textarea
-            className="dsh-swarm-textarea"
-            placeholder="Public brief: what this worker owns and what done looks like…"
-            value={workerBrief}
-            onChange={e => { setWorkerBrief(e.target.value) }}
-            required
-          />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-            <button type="button" className="dsh-swarm-btn" onClick={() => { setShowAddForm(false) }}>
-              Cancel
-            </button>
-            <button type="submit" className="dsh-swarm-btn dsh-swarm-btn-primary" disabled={busy}>
-              Spawn Worker
-            </button>
-          </div>
-        </form>
+      )}
+      {view.stallWarning && (
+        <div className="sw-banner sw-banner-warn">
+          <Icon.Alert />
+          <span className="sw-banner-text">{view.stallWarning}</span>
+          <button type="button" className="sw-btn sw-btn-xs" onClick={() => { handleMention('coordinator') }}>
+            Nudge lead
+          </button>
+        </div>
       )}
 
-      {/* Responsive body: stacked in sidebar, side-by-side in wide conversation tab */}
-      <div className="dsh-swarm-layout">
-        {/* Roster */}
-        <div className="dsh-swarm-roster">
-          {view.members.map(member => (
-            <div
-              key={member.name}
-              className="dsh-swarm-member"
-              data-killed={member.state === 'killed' ? 'true' : 'false'}
-            >
-              <div className="dsh-swarm-member-main">
-                <span className="dsh-swarm-dot" data-state={member.state} title={member.state} />
-                <div className="dsh-swarm-member-meta">
-                  <div className="dsh-swarm-member-name">
-                    <span>@{member.name}</span>
-                    <span style={{ fontSize: 10.5, opacity: 0.65, fontWeight: 400 }}>
-                      {member.state} · {member.workspaceMode}
-                      {member.gitBranch ? ` (${member.gitBranch.split('/').pop()})` : ''}
-                    </span>
-                  </div>
-                  <div className="dsh-swarm-member-sub" title={member.workspacePath}>
-                    {member.modelLabel}
-                  </div>
-                </div>
-              </div>
-              <div className="dsh-swarm-member-actions">
-                {member.state !== 'killed' && models.length > 0 && member.state !== 'working' && (
-                  <select
-                    className="dsh-swarm-select"
-                    value={member.modelLabel}
-                    disabled={busy}
-                    title="Hot-switch model (keeps conversation history)"
-                    onChange={e => { handleSwitchModel(member, e.target.value) }}
-                  >
-                    {!models.some(m => m.display === member.modelLabel) && (
-                      <option value={member.modelLabel}>{member.modelLabel}</option>
-                    )}
-                    {models.map(m => (
-                      <option key={m.display} value={m.display}>{m.display}</option>
-                    ))}
-                  </select>
-                )}
-                {member.state !== 'killed' && (
-                  <button
-                    type="button"
-                    className="dsh-swarm-btn"
-                    onClick={() => { insertMention(member.name) }}
-                    title={`Mention @${member.name}`}
-                  >
-                    @
-                  </button>
-                )}
-                {member.state === 'working' && (
-                  <button
-                    type="button"
-                    className="dsh-swarm-btn"
-                    disabled={busy}
-                    onClick={() => { handleInterrupt(member.name) }}
-                    title="Pause current turn"
-                  >
-                    Stop
-                  </button>
-                )}
-                {member.role === 'worker' && member.state !== 'killed' && (
-                  <button
-                    type="button"
-                    className="dsh-swarm-btn dsh-swarm-btn-danger"
-                    disabled={busy}
-                    onClick={() => { handleKill(member.name) }}
-                    title="Permanently kill worker and remove isolated workspace"
-                  >
-                    Kill
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+      {showAdd && (
+        <div
+          className="sw-overlay"
+          onMouseDown={e => { if (e.target === e.currentTarget) setShowAdd(false) }}
+        >
+          <AddWorkerSheet
+            models={models}
+            forkable={activeMembers.map(m => m.name)}
+            remainingSlots={remainingSlots}
+            busy={pending.has('add')}
+            onSubmit={handleAdd}
+            onClose={() => { setShowAdd(false) }}
+          />
         </div>
+      )}
 
-        <div className="dsh-swarm-feed-col">
-          {/* Filter bar */}
-          <div style={{ padding: '6px 12px 0', display: 'flex', gap: 4, flexWrap: 'wrap', flexShrink: 0 }}>
-            <button
-              type="button"
-              className="dsh-swarm-chip"
-              style={filterMember === null ? { borderColor: '#4d6bfe', color: '#4d6bfe' } : undefined}
-              onClick={() => { setFilterMember(null) }}
-            >
-              All ({view.posts.length})
+      <MemberRoster
+        members={members}
+        models={models}
+        filter={filterMember}
+        pending={pending}
+        collapsed={prefs.rosterCollapsed}
+        onToggleCollapsed={() => { updatePrefs({ rosterCollapsed: !prefs.rosterCollapsed }) }}
+        onFilter={handleFilter}
+        onMention={handleMention}
+        onModel={handleModel}
+        onKill={handleKill}
+        onInterrupt={handleInterrupt}
+      />
+
+      {/* Board toolbar */}
+      <div className="sw-toolbar">
+        <label className="sw-search">
+          <Icon.Search size={13} />
+          <input
+            ref={searchRef}
+            placeholder="Search board"
+            value={search}
+            onChange={e => { setSearch(e.target.value) }}
+            spellCheck={false}
+          />
+          {search ? (
+            <button type="button" className="sw-search-clear" aria-label="Clear search" onClick={() => { setSearch('') }}>
+              <Icon.X size={11} />
             </button>
-            {view.members.map(m => (
-              <button
-                key={m.name}
-                type="button"
-                className="dsh-swarm-chip"
-                style={filterMember === m.name ? { borderColor: '#4d6bfe', color: '#4d6bfe' } : undefined}
-                onClick={() => { setFilterMember(cur => (cur === m.name ? null : m.name)) }}
-              >
-                @{m.name}
-              </button>
-            ))}
-          </div>
-
-          {/* Shared Message Board */}
-          <div className="dsh-swarm-board">
-            {visiblePosts.length === 0 ? (
-              <div style={{ opacity: 0.6, fontSize: 12, textAlign: 'center', padding: 16 }}>
-                No messages on the board yet. Post below with <code>@worker</code> or <code>@coordinator</code>.
-              </div>
-            ) : (
-              visiblePosts.map(post => (
-                <div key={post.id} className="dsh-swarm-post" data-kind={post.kind}>
-                  <div className="dsh-swarm-post-head">
-                    <span className="dsh-swarm-author" data-role={post.authorRole}>
-                      #{post.seq} @{post.author}
-                      {post.kind !== 'message' ? ` · ${post.kind}` : ''}
-                    </span>
-                    <span style={{ opacity: 0.55 }}>{formatTime(post.timestamp)}</span>
-                  </div>
-                  <div className="dsh-swarm-post-body">
-                    {renderWithMentions(post.content)}
-                  </div>
-                </div>
-              ))
-            )}
-            <div ref={boardEndRef} />
-          </div>
-
-          {/* Composer */}
-          <div className="dsh-swarm-composer">
-            <div className="dsh-swarm-chips">
-              <button type="button" className="dsh-swarm-chip" onClick={() => { insertMention('all') }}>
-                @all
-              </button>
-              {activeMembers.map(m => (
-                <button
-                  key={m.name}
-                  type="button"
-                  className="dsh-swarm-chip"
-                  onClick={() => { insertMention(m.name) }}
-                >
-                  @{m.name}
-                </button>
-              ))}
-            </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <textarea
-                className="dsh-swarm-textarea"
-                style={{ minHeight: 42, flex: 1 }}
-                placeholder="Post to the shared board (e.g. @worker-1 please rebase and re-run tests)…"
-                value={draft}
-                onChange={e => { setDraft(e.target.value) }}
-                onKeyDown={e => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault()
-                    handleSendPost()
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="dsh-swarm-btn dsh-swarm-btn-primary"
-                disabled={busy || !draft.trim()}
-                onClick={handleSendPost}
-              >
-                Post
-              </button>
-            </div>
-          </div>
-        </div>
+          ) : <kbd className="sw-search-kbd">/</kbd>}
+        </label>
+        {filterMember && (
+          <button type="button" className="sw-filter-chip" onClick={() => { setFilterMember(null) }} title="Clear filter (Esc)">
+            <Avatar name={filterMember} size={14} />
+            {filterMember}
+            <Icon.X size={10} />
+          </button>
+        )}
+        <button
+          type="button"
+          className="sw-toggle"
+          data-active={prefs.showEvents ? 'true' : undefined}
+          title={prefs.showEvents ? 'Hide system events' : 'Show system events'}
+          onClick={() => { updatePrefs({ showEvents: !prefs.showEvents }) }}
+        >
+          <Icon.Filter size={12} />
+          Events
+        </button>
+        <span className="sw-feed-count" title="Visible / loaded messages">
+          {filtering ? `${visiblePosts.length}/` : ''}{view.totalPosts ?? view.posts.length}
+        </span>
       </div>
+
+      <BoardFeed
+        posts={visiblePosts}
+        hasEarlier={(view.postsOffset ?? 0) > 0 && !filtering}
+        loadingEarlier={loadingEarlier}
+        onLoadEarlier={() => { void loadEarlier() }}
+        query={deferredSearch}
+        filterKey={filterKey}
+        now={now}
+        onMentionClick={handleFilter}
+        emptyHint={filtering
+          ? <>No messages match. <button type="button" className="sw-link-btn" onClick={() => { setFilterMember(null); setSearch('') }}>Clear filters</button></>
+          : <>The board is quiet. Post below and <code>@mention</code> a member to wake them.</>}
+      />
+
+      <Composer ref={composerRef} sessionId={sessionId} members={composerMembers} onSend={handleSend} />
     </div>
   )
 }

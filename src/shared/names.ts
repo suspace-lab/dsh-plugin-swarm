@@ -85,20 +85,76 @@ function stripCodeBlocks(text: string): string {
 }
 
 /**
+ * Check whether a mention token matches a concrete member name, either
+ * directly (`@parser` -> `parser`) or via numbered shard group prefix
+ * (`@parser` -> `parser-1`, `parser-2`, ...), mirroring Antigravity's `named()`.
+ */
+export function matchesRosterName(mention: string, memberName: string): boolean {
+  const lowerMention = mention.toLowerCase()
+  const lowerMember = memberName.toLowerCase()
+  if (lowerMember === lowerMention) return true
+  const shard = lowerMember.match(/^(.+)-\d+$/)
+  return shard ? shard[1] === lowerMention : false
+}
+
+/**
+ * Resolve a target name for lifecycle operations such as `kill`:
+ * exact live member match first; otherwise expand `<name>-<digits>` shard group
+ * in numeric order (e.g. `parser` -> `['parser-1', 'parser-2']`).
+ */
+export function resolveGroupTargets(
+  targetName: string,
+  activeMemberNames: readonly string[],
+): string[] {
+  const trimmed = targetName.trim().toLowerCase()
+  if (!trimmed) return []
+  const exact = activeMemberNames.find(name => name.toLowerCase() === trimmed)
+  if (exact) return [exact]
+  const prefix = `${trimmed}-`
+  const matched = activeMemberNames
+    .filter((name) => {
+      const lower = name.toLowerCase()
+      if (!lower.startsWith(prefix)) return false
+      return /^\d+$/.test(lower.slice(prefix.length))
+    })
+    .sort((a, b) => {
+      const numA = Number(a.slice(prefix.length))
+      const numB = Number(b.slice(prefix.length))
+      return numA - numB
+    })
+  return matched
+}
+
+/**
  * Extract valid `@mentions` from a message board post.
- * Recognizes `@all`, `@coordinator`, and any `@<name>` matching `knownNames`.
- * Ignores email addresses (preceded by an alphanumeric/word char) and code blocks.
+ * Recognizes `@all`, `@coordinator`, exact `@<name>` in `knownNames`,
+ * and shard group prefixes (`@parser` when `parser-1` is in `knownNames`).
+ * Matching is case-insensitive and ignores email addresses and code blocks.
  */
 export function extractMentions(text: string, knownNames: ReadonlySet<string>): string[] {
   const cleaned = stripCodeBlocks(text)
-  const mentionRe = /(?:^|[^a-zA-Z0-9_.-])@([a-z0-9][a-z0-9_-]{0,23})(?![a-zA-Z0-9_-])/g
+  const mentionRe = /(?:^|[^a-zA-Z0-9_.-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,23})(?![a-zA-Z0-9_-])/g
+  const lowerKnown = new Set<string>()
+  const groupPrefixes = new Set<string>()
+  for (const name of knownNames) {
+    const lower = name.toLowerCase()
+    lowerKnown.add(lower)
+    const shard = lower.match(/^(.+)-\d+$/)
+    if (shard?.[1]) groupPrefixes.add(shard[1])
+  }
+
   const found: string[] = []
   const seen = new Set<string>()
   let match: RegExpExecArray | null
   while ((match = mentionRe.exec(cleaned)) !== null) {
-    const target = match[1]!
+    const target = match[1]!.toLowerCase()
     if (seen.has(target)) continue
-    if (target === 'all' || target === COORDINATOR_NAME || knownNames.has(target)) {
+    if (
+      target === 'all'
+      || target === COORDINATOR_NAME
+      || lowerKnown.has(target)
+      || groupPrefixes.has(target)
+    ) {
       seen.add(target)
       found.push(target)
     }
@@ -108,6 +164,7 @@ export function extractMentions(text: string, knownNames: ReadonlySet<string>): 
 
 /**
  * Resolve explicit mention targets into concrete non-killed member names,
+ * supporting `@all` and numbered shard group prefixes (`@parser` -> `parser-1..k`),
  * excluding the sender so nobody wakes themselves in an infinite loop.
  */
 export function resolveDispatchTargets(
@@ -115,22 +172,26 @@ export function resolveDispatchTargets(
   senderName: string,
   activeMemberNames: readonly string[],
 ): string[] {
-  const activeSet = new Set(activeMemberNames)
+  const lowerSender = senderName.toLowerCase()
   const targets: string[] = []
   const seen = new Set<string>()
   for (const mention of mentions) {
-    if (mention === 'all') {
+    const lowerMention = mention.toLowerCase()
+    if (lowerMention === 'all') {
       for (const name of activeMemberNames) {
-        if (name !== senderName && !seen.has(name)) {
+        if (name.toLowerCase() !== lowerSender && !seen.has(name)) {
           seen.add(name)
           targets.push(name)
         }
       }
       continue
     }
-    if (mention !== senderName && activeSet.has(mention) && !seen.has(mention)) {
-      seen.add(mention)
-      targets.push(mention)
+    for (const name of activeMemberNames) {
+      if (name.toLowerCase() === lowerSender || seen.has(name)) continue
+      if (matchesRosterName(lowerMention, name)) {
+        seen.add(name)
+        targets.push(name)
+      }
     }
   }
   return targets

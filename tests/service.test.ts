@@ -414,4 +414,177 @@ describe('SwarmService end-to-end integration', () => {
     expect(mirrored).toBeDefined()
     expect(mirrored.content).toContain('@coordinator Architecture summary complete.')
   })
+
+  it('supports swarm_read, swarm_wait (blocking + wait_check), group addressing & group kill, and killed-name immutability', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { maxLiveWorkers: 5 })
+
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const readTool = host.tools.get('swarm_read')!
+    const waitTool = host.tools.get('swarm_wait')!
+    expect(readTool).toBeDefined()
+    expect(waitTool).toBeDefined()
+
+    const signal = new AbortController().signal
+
+    // Spawn a 2-worker shard group `parser-1`, `parser-2`
+    await swarmTool.execute(
+      { action: 'add', name: 'parser', brief: 'Parse files.', n: 2 },
+      { agent: host.root, signal },
+    )
+    const parser1 = [...host.agents.values()].find(a => a.id.includes('parser-1'))!
+    const parser2 = [...host.agents.values()].find(a => a.id.includes('parser-2'))!
+
+    // Coordinator starts blocking wait after current head (#2)
+    const waitPromise = waitTool.execute({ since: 2, mentions_only: true }, { agent: host.root, signal })
+
+    // parser-1 posts mentioning @coordinator -> wakes waitPromise directly without redundant sendMessage
+    const sentBefore = host.sentMessages.length
+    await postTool.execute({ message: '@coordinator finished slice 1' }, { agent: parser1, signal })
+
+    const waitRes = JSON.parse(await waitPromise as string)
+    expect(waitRes.woken).toBe(true)
+    expect(waitRes.immediate).toBe(false)
+    expect(waitRes.messages.some((m: any) => m.author === 'parser-1')).toBe(true)
+    // Coordinator was already woken via swarm_wait, so no duplicate sendMessage to root
+    expect(host.sentMessages.slice(sentBefore).some(m => m.targetId === host.root.id)).toBe(false)
+
+    // wait_check: calling swarm_wait with stale `since: 0` returns immediately without parking
+    const immediateRes = JSON.parse(
+      await waitTool.execute({ since: 0, mentions_only: true }, { agent: host.root, signal }) as string,
+    )
+    expect(immediateRes.woken).toBe(true)
+    expect(immediateRes.immediate).toBe(true)
+
+    // Group prefix mention `@parser` wakes both parser-1 and parser-2
+    const beforeGroup = host.sentMessages.length
+    const groupPost = await postTool.execute({ message: '@parser please rebase now' }, { agent: host.root, signal }) as string
+    expect(groupPost).toContain('@parser-1')
+    expect(groupPost).toContain('@parser-2')
+    const groupDelivered = host.sentMessages.slice(beforeGroup).map(m => m.targetId)
+    expect(groupDelivered).toContain(parser1.id)
+    expect(groupDelivered).toContain(parser2.id)
+
+    // swarm_read by exact `seqs` and by `since`, advancing lastReadSeq
+    const bySeqs = JSON.parse(await readTool.execute({ seqs: [1, 3] }, { agent: parser1, signal }) as string)
+    expect(bySeqs.messages.map((m: any) => m.seq)).toEqual([1, 3])
+    expect(bySeqs.lastReadSeq).toBeGreaterThanOrEqual(3)
+
+    // Group kill: `kill{name:"parser"}` kills both parser-1 and parser-2
+    const killGroupRes = await swarmTool.execute({ action: 'kill', name: 'parser' }, { agent: host.root, signal }) as string
+    expect(killGroupRes).toContain('@parser-1')
+    expect(killGroupRes).toContain('@parser-2')
+
+    // Killed names cannot be reused
+    await expect(
+      swarmTool.execute({ action: 'add', name: 'parser-1', brief: 'Reuse name' }, { agent: host.root, signal }),
+    ).rejects.toThrow(/cannot be reused/)
+  })
+
+  it('triggers lightweight park guard once when a worker ends turn with unread @mentions', async () => {
+    const host = createMockHost()
+    await apply(host.ctx)
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const signal = new AbortController().signal
+
+    await swarmTool.execute({ action: 'add', name: 'auditor', brief: 'Audit auth.' }, { agent: host.root, signal })
+    const auditor = [...host.agents.values()].find(a => a.id.includes('auditor'))!
+
+    // Simulate auditor currently working when a new @auditor post arrives
+    ;(auditor as { status: 'idle' | 'running' }).status = 'running'
+    await postTool.execute({ message: '@auditor also check token expiry!' }, { agent: host.root, signal })
+
+    const beforeEnd = host.sentMessages.length
+    ;(auditor as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('subagent/end', {
+      runId: 'run-audit-1',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: auditor.id,
+      local: true,
+      stopReason: 'completed',
+      lastAssistantMessage: [],
+    })
+    await new Promise(resolve => setTimeout(resolve, 15))
+
+    const nudges = host.sentMessages.slice(beforeEnd).filter(m => m.targetId === auditor.id && m.text.includes('Park Guard'))
+    expect(nudges).toHaveLength(1)
+
+    // Ending turn again without any new unread mention must NOT nudge a second time (lastNudgedSeq dedupe)
+    host.emit('subagent/end', {
+      runId: 'run-audit-2',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: auditor.id,
+      local: true,
+      stopReason: 'completed',
+      lastAssistantMessage: [],
+    })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const nudgesAfter = host.sentMessages.slice(beforeEnd).filter(m => m.targetId === auditor.id && m.text.includes('Park Guard'))
+    expect(nudgesAfter).toHaveLength(1)
+  })
+
+  it('supports conditional etag, incremental delta, tail windowing, pagination route, stallWarning, and per-member rate limiting', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { rateLimitPerMinute: 3 })
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const signal = new AbortController().signal
+
+    await swarmTool.execute({ action: 'add', name: 'dev', brief: 'Build feature.' }, { agent: host.root, signal })
+    const dev = [...host.agents.values()].find(a => a.id.includes('dev'))!
+
+    // Dev posts 3 times (hits rate limit of 3/min)
+    await postTool.execute({ message: 'update 1' }, { agent: dev, signal })
+    await postTool.execute({ message: 'update 2' }, { agent: dev, signal })
+    await postTool.execute({ message: '@coordinator update 3 done' }, { agent: dev, signal })
+
+    await expect(
+      postTool.execute({ message: 'update 4 should be rate limited' }, { agent: dev, signal }),
+    ).rejects.toThrow(/rate limit exceeded/i)
+
+    // HTTP state route: full tail=2 -> etag unchanged -> delta after new post -> messages page
+    const getState = host.routes.get('/api/swarm.state')!
+    const getMessages = host.routes.get('/api/swarm.messages')!
+    expect(getMessages).toBeDefined()
+
+    const tailResp = await getState(new Request('http://localhost/api/swarm.state?sessionId=root-session&tail=2'))
+    const tailBody = await tailResp.json() as any
+    expect(tailBody.ok).toBe(true)
+    expect(tailBody.data.totalPosts).toBe(4)
+    expect(tailBody.data.posts).toHaveLength(2)
+    expect(tailBody.data.postsOffset).toBe(2)
+    expect(tailBody.data.etag).toBeTruthy()
+    expect(tailBody.data.stallWarning).toContain('Possible stall')
+
+    // Same etag -> unchanged
+    const etag = tailBody.data.etag as string
+    const unchangedResp = await getState(new Request(`http://localhost/api/swarm.state?sessionId=root-session&etag=${etag}`))
+    const unchangedBody = await unchangedResp.json() as any
+    expect(unchangedBody.ok).toBe(true)
+    expect(unchangedBody.data.unchanged).toBe(true)
+
+    // New post -> delta response with only the 1 new post
+    await postTool.execute({ message: '@dev looks good!' }, { agent: host.root, signal })
+    const deltaResp = await getState(
+      new Request(`http://localhost/api/swarm.state?sessionId=root-session&etag=${etag}&since=4&known=4`),
+    )
+    const deltaBody = await deltaResp.json() as any
+    expect(deltaBody.ok).toBe(true)
+    expect(deltaBody.data.delta).toBe(true)
+    expect(deltaBody.data.posts).toHaveLength(1)
+    expect(deltaBody.data.posts[0].seq).toBe(5)
+
+    // Paginate earlier messages before seq 3
+    const pageResp = await getMessages(
+      new Request('http://localhost/api/swarm.messages?sessionId=root-session&beforeSeq=3&limit=10'),
+    )
+    const pageBody = await pageResp.json() as any
+    expect(pageBody.ok).toBe(true)
+    expect(pageBody.data.posts.map((p: any) => p.seq)).toEqual([1, 2])
+    expect(pageBody.data.offset).toBe(0)
+  })
 })

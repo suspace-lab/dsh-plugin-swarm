@@ -10,6 +10,7 @@ import type {
   SwarmMemberRecord,
   SwarmModelRef,
   SwarmStateSnapshot,
+  SwarmWakeMode,
 } from '../shared/types.ts'
 
 export const SWARM_PROJECTION_KEY = 'swarm'
@@ -20,6 +21,9 @@ export const SWARM_EVENT_TITLE = 'swarm/title'
 export const SWARM_EVENT_MEMBER_ADDED = 'swarm/member-added'
 export const SWARM_EVENT_MEMBER_MODEL = 'swarm/member-model'
 export const SWARM_EVENT_MEMBER_KILLED = 'swarm/member-killed'
+export const SWARM_EVENT_MEMBER_READ = 'swarm/member-read'
+export const SWARM_EVENT_MEMBER_NUDGED = 'swarm/member-nudged'
+export const SWARM_EVENT_MEMBER_WAIT = 'swarm/member-wait'
 export const SWARM_EVENT_POST = 'swarm/post'
 
 const modelRefSchema = z.object({
@@ -43,6 +47,10 @@ const memberRecordSchema = z.object({
   killed: z.boolean(),
   createdAt: z.number(),
   killedAt: z.number().optional(),
+  lastReadSeq: z.number().int().nonnegative().optional(),
+  lastNudgedSeq: z.number().int().nonnegative().optional(),
+  waitSince: z.number().int().nonnegative().optional(),
+  wakeMode: z.enum(['mentions', 'anything', 'working']).optional(),
 })
 
 const boardPostSchema = z.object({
@@ -69,6 +77,8 @@ export const swarmWireViewSchema = z.object({
   active: z.boolean(),
   title: z.string(),
   maxLiveWorkers: z.number().int().min(1),
+  head: z.number().int().nonnegative(),
+  totalPosts: z.number().int().nonnegative(),
   members: z.array(memberRecordSchema),
   posts: z.array(boardPostSchema),
 })
@@ -89,7 +99,6 @@ export function emptySwarmState(defaultMaxLiveWorkers = 10): SwarmStateSnapshot 
 export function applySwarmEvent(
   state: SwarmStateSnapshot,
   event: DshSessionEvent,
-  maxBoardPosts = 300,
 ): SwarmStateSnapshot {
   if (!event.type.startsWith('swarm/')) return state
   const data = event.data as Record<string, unknown> | null | undefined
@@ -138,7 +147,53 @@ export function applySwarmEvent(
       if (!name) return state
       const killedAt = typeof data.killedAt === 'number' ? data.killedAt : Date.now()
       const members = state.members.map(m => (
-        m.name === name ? { ...m, killed: true, killedAt } : m
+        m.name === name ? { ...m, killed: true, killedAt, wakeMode: 'working' as const } : m
+      ))
+      return { ...state, members }
+    }
+
+    case SWARM_EVENT_MEMBER_READ: {
+      const name = typeof data.name === 'string' ? data.name : undefined
+      const seq = typeof data.seq === 'number' && Number.isInteger(data.seq) && data.seq >= 0 ? data.seq : undefined
+      if (!name || seq === undefined) return state
+      const members = state.members.map(m => (
+        m.name === name
+          ? { ...m, lastReadSeq: Math.max(m.lastReadSeq ?? 0, seq) }
+          : m
+      ))
+      return { ...state, members }
+    }
+
+    case SWARM_EVENT_MEMBER_NUDGED: {
+      const name = typeof data.name === 'string' ? data.name : undefined
+      const seq = typeof data.seq === 'number' && Number.isInteger(data.seq) && data.seq >= 0 ? data.seq : undefined
+      if (!name || seq === undefined) return state
+      const members = state.members.map(m => (
+        m.name === name
+          ? { ...m, lastNudgedSeq: Math.max(m.lastNudgedSeq ?? 0, seq) }
+          : m
+      ))
+      return { ...state, members }
+    }
+
+    case SWARM_EVENT_MEMBER_WAIT: {
+      const name = typeof data.name === 'string' ? data.name : undefined
+      const wakeMode: SwarmWakeMode | undefined =
+        data.wakeMode === 'mentions' || data.wakeMode === 'anything' || data.wakeMode === 'working'
+          ? data.wakeMode
+          : undefined
+      const waitSince = typeof data.waitSince === 'number' && Number.isInteger(data.waitSince) && data.waitSince >= 0
+        ? data.waitSince
+        : undefined
+      if (!name || (!wakeMode && waitSince === undefined)) return state
+      const members = state.members.map(m => (
+        m.name === name
+          ? {
+              ...m,
+              ...(wakeMode ? { wakeMode } : {}),
+              ...(waitSince !== undefined ? { waitSince } : {}),
+            }
+          : m
       ))
       return { ...state, members }
     }
@@ -148,14 +203,13 @@ export function applySwarmEvent(
       if (!parsed.success) return state
       const post = parsed.data as SwarmBoardPost
       if (state.posts.some(p => p.id === post.id)) return state
+      // Append-only: retain full board history in state so `#seq` references and `swarm_read{since}` never lose old posts.
+      // Windowing (`maxBoardPosts`) is applied only at the wire/output layer.
       const nextPosts = [...state.posts, post]
-      const trimmedPosts = nextPosts.length > maxBoardPosts
-        ? nextPosts.slice(nextPosts.length - maxBoardPosts)
-        : nextPosts
       return {
         ...state,
         active: true,
-        posts: trimmedPosts,
+        posts: nextPosts,
         nextPostSeq: Math.max(state.nextPostSeq, post.seq + 1),
       }
     }
@@ -172,16 +226,24 @@ export function createSwarmProjectionDefinition(defaultMaxLiveWorkers = 10, maxB
     stateSchema: swarmStateSchema,
     init: () => emptySwarmState(defaultMaxLiveWorkers),
     apply: (state: SwarmStateSnapshot, event: DshSessionEvent) =>
-      applySwarmEvent(state, event, maxBoardPosts),
+      applySwarmEvent(state, event),
     wire: {
       viewSchema: swarmWireViewSchema,
-      view: (state: SwarmStateSnapshot): SwarmProjectionWireView => ({
-        active: state.active,
-        title: state.title,
-        maxLiveWorkers: state.maxLiveWorkers,
-        members: [...state.members],
-        posts: state.posts.map(p => ({ ...p, mentions: [...p.mentions] })),
-      }),
+      view: (state: SwarmStateSnapshot): SwarmProjectionWireView => {
+        const windowedPosts = state.posts.length > maxBoardPosts
+          ? state.posts.slice(state.posts.length - maxBoardPosts)
+          : state.posts
+        const head = state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0
+        return {
+          active: state.active,
+          title: state.title,
+          maxLiveWorkers: state.maxLiveWorkers,
+          head,
+          totalPosts: state.posts.length,
+          members: [...state.members],
+          posts: windowedPosts.map(p => ({ ...p, mentions: [...p.mentions] })),
+        }
+      },
     },
   }
 }

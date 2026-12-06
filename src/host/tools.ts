@@ -1,5 +1,6 @@
 /**
- * Model-facing Swarm tools (`swarm` and `swarm_post`) and dynamic system prompt injection.
+ * Model-facing Swarm tools (`swarm`, `swarm_post`, `swarm_read`, `swarm_wait`)
+ * and dynamic system prompt injection.
  */
 
 import type {
@@ -25,6 +26,18 @@ function asPositiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined
 }
 
+function asNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+function asPositiveIntArray(value: unknown): number[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'number' && Number.isInteger(item) && item >= 1)) {
+    throw new Error('`seqs` must be an array of positive integers.')
+  }
+  return value
+}
+
 function asStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
   if (!value.every(item => typeof item === 'string')) {
@@ -47,13 +60,13 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
       'Manage the multi-agent Swarm on the shared message board. '
       + 'Actions: '
       + '`add` spawns one or more workers (single `name`, homogeneous `n`, or sharded `tasks[]`) and posts `brief` publicly as an @mention; '
-      + 'pass `workspace: "share"` for an isolated git worktree, `"branch"` for an isolated clone, or omit (`"inherit"`) for read-only work; '
+      + 'pass `workspace: "share"` for an isolated git worktree starting from `HEAD` (uncommitted working-tree edits are not copied), `"branch"` for an isolated clone, or omit (`"inherit"`) for read-only work; '
       + 'pass `fork: "<member>"` (or `"coordinator"`) to inherit that member\'s conversation history; '
       + 'pass `model` to pin a specific provider/model (defaults to your current model); '
-      + '`status` lists every member, its model, workspace, and live state (`working`, `waiting`, `stopped`, `killed`); '
+      + '`status` lists every member, its model, workspace, cursors (`lastReadSeq`, `unread`), live state (`working`, `waiting`, `stopped`, `killed`), and any stall warning (optionally pass `since` to inspect board posts after `#since`); '
       + '`models` lists available LLM routes (`all: true` for full catalog); '
       + '`model` hot-switches a waiting worker (or yourself) to another model while preserving conversation history; '
-      + '`kill` permanently destroys a worker and deletes its `share`/`branch` workspace (land/merge work first!); '
+      + '`kill` permanently destroys a worker (or shard group prefix such as `coder` -> `coder-1..k`) and deletes its `share`/`branch` workspace (land/merge work first! Killed names cannot be reused); '
       + '`title` names the swarm for the UI (coordinator only).',
     parameters: {
       type: 'object',
@@ -112,6 +125,11 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           type: 'string',
           description: 'Optional reason for switching models in `model`.',
         },
+        since: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional for `status`: return board posts strictly after this `#seq` instead of the default last 10.',
+        },
       },
     },
     output: {
@@ -127,10 +145,17 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         case 'status': {
           const root = swarm.rootOf(caller)
           const view = await swarm.getView(root)
+          const since = asNonNegativeInt(args.since)
+          const selectedPosts = since !== undefined
+            ? view.posts.filter(p => p.seq > since).slice(0, 50)
+            : view.posts.slice(-10)
           return JSON.stringify({
             active: view.active,
             title: view.title,
+            head: view.head,
+            totalPosts: view.totalPosts,
             capacity: `${view.liveWorkers}/${view.maxLiveWorkers} live workers`,
+            ...(view.stallWarning ? { stallWarning: view.stallWarning } : {}),
             members: view.members.map(m => ({
               name: m.name,
               role: m.role,
@@ -141,8 +166,14 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
               workspacePath: m.workspacePath,
               ...(m.spawnedBy ? { spawnedBy: m.spawnedBy } : {}),
               backend: m.backend,
+              lastReadSeq: m.lastReadSeq ?? 0,
+              unread: m.unread,
+              ...(m.waitSince !== undefined && m.wakeMode && m.wakeMode !== 'working'
+                ? { parkedOn: `${m.wakeMode} after #${m.waitSince}` }
+                : {}),
+              ...(m.lastPostSeq !== undefined ? { lastPostSeq: m.lastPostSeq } : {}),
             })),
-            recentPosts: view.posts.slice(-10).map(p => ({
+            recentPosts: selectedPosts.map(p => ({
               seq: p.seq,
               author: p.author,
               mentions: p.mentions,
@@ -201,8 +232,12 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         case 'kill': {
           const name = asString(args.name)
           if (!name) throw new Error('`name` is required for action="kill".')
-          const { killed, cleanedWorkspace, view } = await swarm.killWorker(caller, name)
-          return `Permanently killed @${killed}${cleanedWorkspace ? ' and removed its isolated workspace' : ''}. Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`
+          const { killed, killedNames, cleanedWorkspace, view } = await swarm.killWorker(caller, name)
+          if (killedNames.length === 0) {
+            return `Worker @${killed} was already killed. Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`
+          }
+          const formatted = killedNames.map(n => `@${n}`).join(', ')
+          return `Permanently killed ${formatted}${cleanedWorkspace ? ' and removed isolated workspace(s)' : ''}. Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`
         }
 
         default:
@@ -216,7 +251,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     environment: 'independent',
     description:
       'Post a public message to the Swarm shared message board. '
-      + 'Include `@<member>` (e.g. `@coordinator`, `@worker-1`, or `@all`) to wake sleeping/stopped members or steer active ones.',
+      + 'Include `@<member>` (exact name like `@coordinator`, `@worker-1`, shard group prefix like `@coder` for `coder-1..k`, or `@all`) to wake sleeping/waiting members or steer active ones.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -245,8 +280,131 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     },
   }
 
+  const swarmReadTool: DshToolDefinition = {
+    name: 'swarm_read',
+    environment: 'independent',
+    description:
+      'Read messages from the full append-only Swarm message board, oldest first, and advance your `lastReadSeq` cursor. '
+      + 'Pass `since` to read only messages posted after a sequence number, or `seqs` to read specific `#seq` references (ignoring `since` and `limit`). '
+      + 'Without `since` or `seqs`, returns the most recent messages.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        since: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Return oldest messages with sequence number strictly greater than `since` (0 reads from the beginning).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: 'Maximum number of messages to return (default 20, max 200).',
+        },
+        seqs: {
+          type: 'array',
+          items: { type: 'integer', minimum: 1 },
+          description: 'Return only messages matching these exact sequence numbers, ignoring `since` and `limit`.',
+        },
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
+    },
+    async execute(rawArgs, exec) {
+      const args = (typeof rawArgs === 'object' && rawArgs !== null ? rawArgs : {}) as Record<string, unknown>
+      const caller = requireAgent(exec.agent, 'swarm_read')
+      const since = asNonNegativeInt(args.since)
+      const limit = asPositiveInt(args.limit)
+      const seqs = asPositiveIntArray(args.seqs)
+      const result = await swarm.readBoard(caller, {
+        ...(since !== undefined ? { since } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(seqs ? { seqs } : {}),
+      })
+      return JSON.stringify({
+        head: result.head,
+        totalPosts: result.totalPosts,
+        lastReadSeq: result.lastReadSeq,
+        unread: result.unread,
+        messages: result.posts.map(p => ({
+          seq: p.seq,
+          author: p.author,
+          role: p.authorRole,
+          kind: p.kind,
+          mentions: p.mentions,
+          content: p.content,
+          timestamp: p.timestamp,
+        })),
+      }, null, 2)
+    },
+  }
+
+  const swarmWaitTool: DshToolDefinition = {
+    name: 'swarm_wait',
+    environment: 'independent',
+    description:
+      'Block the current turn until another swarm member posts a relevant message after `since` (instead of polling `swarm({ action: "status" })`). '
+      + 'If a matching post already arrived after `since`, returns immediately (`wait_check` prevents lost wakeups). '
+      + 'Pass the highest `#seq` you have actually seen as `since` (not the board head) so messages posted while you were working are not missed. '
+      + 'Note: in DSH this tool holds the current turn open until woken or interrupted.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['since'],
+      properties: {
+        since: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Wake for messages posted strictly after this sequence number (pass the highest #seq you have seen; 0 waits for the whole board).',
+        },
+        mentions_only: {
+          type: 'boolean',
+          description: 'If true (default), wake only when called by name, shard prefix, or `@all`. Set false to wake on any non-system board post.',
+        },
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
+    },
+    async execute(rawArgs, exec) {
+      const args = (typeof rawArgs === 'object' && rawArgs !== null ? rawArgs : {}) as Record<string, unknown>
+      const caller = requireAgent(exec.agent, 'swarm_wait')
+      const since = asNonNegativeInt(args.since)
+      if (since === undefined) {
+        throw new Error('`since` (non-negative integer) is required for swarm_wait.')
+      }
+      const mentionsOnly = args.mentions_only !== false
+      const result = await swarm.waitForBoard(caller, {
+        since,
+        mentionsOnly,
+        signal: exec.signal,
+      })
+      return JSON.stringify({
+        woken: result.woken,
+        immediate: result.immediate,
+        head: result.head,
+        since: result.since,
+        messages: result.posts.map(p => ({
+          seq: p.seq,
+          author: p.author,
+          role: p.authorRole,
+          kind: p.kind,
+          mentions: p.mentions,
+          content: p.content,
+          timestamp: p.timestamp,
+        })),
+      }, null, 2)
+    },
+  }
+
   ctx.tools.register(swarmTool)
   ctx.tools.register(swarmPostTool)
+  ctx.tools.register(swarmReadTool)
+  ctx.tools.register(swarmWaitTool)
 
   const order = typeof ctx.systemPrompt.getSectionOrder === 'function'
     ? ctx.systemPrompt.getSectionOrder('TEAM_POLICY') + 1

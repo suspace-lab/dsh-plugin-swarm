@@ -11,7 +11,20 @@ import type {
 import type { SwarmService } from './service.ts'
 
 export const SWARM_STATE_PATH = '/api/swarm.state'
+export const SWARM_MESSAGES_PATH = '/api/swarm.messages'
 export const SWARM_ACTION_PATH = '/api/swarm.action'
+
+function parseNonNegativeIntParam(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 0 ? n : undefined
+}
+
+function parsePositiveIntParam(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 1 ? n : undefined
+}
 
 function jsonResponse<T>(body: SwarmHttpResponse<T>, status = 200): Response {
   return Response.json(body, {
@@ -37,6 +50,10 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
           const url = new URL(request.url)
           const sessionId = url.searchParams.get('sessionId')?.trim()
           const includeModels = url.searchParams.get('includeModels') === '1'
+          const etag = url.searchParams.get('etag')?.trim() || undefined
+          const since = parseNonNegativeIntParam(url.searchParams.get('since'))
+          const known = parseNonNegativeIntParam(url.searchParams.get('known'))
+          const tail = parsePositiveIntParam(url.searchParams.get('tail'))
           if (!sessionId) {
             return jsonResponse({ ok: false, error: 'Missing required `sessionId` query parameter.' }, 400)
           }
@@ -45,8 +62,45 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
             return jsonResponse({ ok: false, error: `Session "${sessionId}" is not currently loaded.` }, 404)
           }
           const root = swarm.rootOf(agent)
-          const view = await swarm.getView(root, includeModels)
-          return jsonResponse({ ok: true, data: view })
+          const payload = await swarm.getStatePayload(root, {
+            includeModels,
+            ...(etag ? { etag } : {}),
+            ...(since !== undefined ? { since } : {}),
+            ...(known !== undefined ? { known } : {}),
+            ...(tail !== undefined ? { tail } : {}),
+          })
+          return jsonResponse({ ok: true, data: payload })
+        } catch (error) {
+          return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500)
+        }
+      },
+    })
+
+    connection.fetch.register({
+      path: SWARM_MESSAGES_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const url = new URL(request.url)
+          const sessionId = url.searchParams.get('sessionId')?.trim()
+          const beforeSeq = parsePositiveIntParam(url.searchParams.get('beforeSeq'))
+          const fromSeq = parsePositiveIntParam(url.searchParams.get('fromSeq'))
+          const limit = parsePositiveIntParam(url.searchParams.get('limit'))
+          if (!sessionId) {
+            return jsonResponse({ ok: false, error: 'Missing required `sessionId` query parameter.' }, 400)
+          }
+          const agent = connCtx.agents.get(sessionId)
+          if (!agent) {
+            return jsonResponse({ ok: false, error: `Session "${sessionId}" is not currently loaded.` }, 404)
+          }
+          const root = swarm.rootOf(agent)
+          const page = swarm.getMessagesPage(root, {
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            ...(fromSeq !== undefined ? { fromSeq } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })
+          return jsonResponse({ ok: true, data: page })
         } catch (error) {
           return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500)
         }

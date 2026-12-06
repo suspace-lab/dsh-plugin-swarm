@@ -60,11 +60,12 @@ describe('workspace isolation manager', () => {
     await writeFile(join(shared.workspacePath, 'worker.txt'), 'isolated', 'utf8')
     expect(existsSync(join(repo, 'worker.txt'))).toBe(false)
 
-    await cleanupWorkerWorkspace({
+    const cleanedShare = await cleanupWorkerWorkspace({
       mode: 'share',
       workspacePath: shared.workspacePath,
       baseCwd: repo,
     })
+    expect(cleanedShare).toBe(true)
     expect(existsSync(shared.workspacePath)).toBe(false)
 
     // 3. branch (isolated clone)
@@ -76,11 +77,12 @@ describe('workspace isolation manager', () => {
       workspaceRootDir: wsRoot,
     })
     expect(existsSync(join(branched.workspacePath, 'README.md'))).toBe(true)
-    await cleanupWorkerWorkspace({
+    const cleanedBranch = await cleanupWorkerWorkspace({
       mode: 'branch',
       workspacePath: branched.workspacePath,
       baseCwd: repo,
     })
+    expect(cleanedBranch).toBe(true)
     expect(existsSync(branched.workspacePath)).toBe(false)
   })
 })

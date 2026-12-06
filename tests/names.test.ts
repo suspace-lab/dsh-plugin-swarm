@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
   expandRosterNames,
   extractMentions,
+  matchesRosterName,
   resolveDispatchTargets,
+  resolveGroupTargets,
   validateWorkerName,
 } from '../src/shared/names.ts'
 
@@ -57,5 +59,19 @@ describe('@mention extraction & dispatch targets', () => {
     const active = ['coordinator', 'api-dev', 'ui-dev']
     expect(resolveDispatchTargets(['all'], 'coordinator', active)).toEqual(['api-dev', 'ui-dev'])
     expect(resolveDispatchTargets(['api-dev', 'coordinator'], 'api-dev', active)).toEqual(['coordinator'])
+  })
+
+  it('supports case-insensitive @mentions and shard group prefix addressing (@coder -> coder-1..k)', () => {
+    const known = new Set(['coordinator', 'coder-1', 'coder-2', 'reviewer'])
+    expect(extractMentions('Ping @Coder and @REVIEWER please.', known)).toEqual(['coder', 'reviewer'])
+    expect(matchesRosterName('coder', 'coder-1')).toBe(true)
+    expect(matchesRosterName('coder', 'coder-12')).toBe(true)
+    expect(matchesRosterName('coder', 'coder-extra')).toBe(false)
+
+    const active = ['coordinator', 'coder-1', 'coder-2', 'reviewer']
+    expect(resolveDispatchTargets(['coder'], 'coordinator', active)).toEqual(['coder-1', 'coder-2'])
+    expect(resolveDispatchTargets(['coder'], 'coder-1', active)).toEqual(['coder-2'])
+    expect(resolveGroupTargets('coder', active)).toEqual(['coder-1', 'coder-2'])
+    expect(resolveGroupTargets('coder-2', active)).toEqual(['coder-2'])
   })
 })
