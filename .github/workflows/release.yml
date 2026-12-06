@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v0.1.0). Leave empty to use package.json version.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v${PKG_VERSION}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build host & client bundles
+        run: pnpm run build
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Pack DSH plugin tarball & checksums
+        id: pack
+        shell: bash
+        run: |
+          TARBALL=$(npm pack --silent | tail -n 1)
+          sha256sum "${TARBALL}" > SHA256SUMS
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release & upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          {
+            echo "Automated release of \`dsh-plugin-swarm\` (\`${TAG}\`) for DeepSeek Harness Desktop (\`/Applications/DeepSeek Harness.app\`) and WebUI."
+            echo ""
+            echo "### Install into DeepSeek Harness Desktop"
+            echo "Quit DeepSeek Harness first (\`⌘Q\`), then run:"
+            echo ""
+            echo '```bash'
+            echo "# Direct tarball install (prebuilt, no build scripts):"
+            echo "dsh plugin --profile desktop add https://github.com/${REPO}/releases/download/${TAG}/${TARBALL}"
+            echo ""
+            echo "# Or via GitHub tag:"
+            echo "dsh plugin --profile desktop add github:${REPO}#${TAG}"
+            echo '```'
+          } > release-notes.md
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${TARBALL}" SHA256SUMS --clobber
+            gh release edit "${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" "${TARBALL}" SHA256SUMS \
+              --title "${TAG} — dsh-plugin-swarm" \
+              --notes-file release-notes.md
+          fi
+
+      - name: Publish to npm (when NPM_TOKEN secret or ENABLE_NPM_PUBLISH var is configured)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          ENABLE_NPM_PUBLISH: ${{ vars.ENABLE_NPM_PUBLISH }}
+        shell: bash
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN}" ] || [ "${ENABLE_NPM_PUBLISH}" = "true" ]; then
+            npm publish --provenance --access public
+          else
+            echo "Skipping npm publish (configure NPM_TOKEN secret or ENABLE_NPM_PUBLISH=true variable with npm Trusted Publishing to enable)."
+          fi
