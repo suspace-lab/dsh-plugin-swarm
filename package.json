@@ -52,7 +52,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "prepare": "node build.mjs",
+    "prepack": "node build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "pack:tgz": "pnpm run build && pnpm pack"

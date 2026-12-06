@@ -22,14 +22,14 @@ Antigravity 风格的多智能体 **Swarm** 编排插件，专为 **DeepSeek Har
 
 ## 安装到 `/Applications/DeepSeek Harness.app`
 
-### 方式 A：一行命令从 GitHub Release 安装（推荐，无需额外 build 权限）
+### 方式 A：一行命令直接从 GitHub 安装（推荐，已内置预构建产物，无需 build 权限）
 
 1. 如果还没有注册 `dsh` 终端命令，在 **DeepSeek Harness** 顶部应用菜单点击 **管理 dsh 命令… → 安装**（会在 `/usr/local/bin/dsh` 创建启动器）。
 2. 先退出正在运行的 DeepSeek Harness Desktop（`⌘Q`），因为 Electron 会独占 `desktop` profile 锁。
 3. 在终端执行：
 
 ```bash
-dsh plugin --profile desktop add https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.1.0/dsh-plugin-swarm-0.1.0.tgz
+dsh plugin --profile desktop add github:suspace-lab/dsh-plugin-swarm#v0.1.0
 ```
 
 4. 重新打开 `/Applications/DeepSeek Harness.app` 即可生效。
@@ -37,7 +37,7 @@ dsh plugin --profile desktop add https://github.com/suspace-lab/dsh-plugin-swarm
 ### 方式 B：在桌面端 UI 中安装
 
 1. 打开 **Plugins → Add plugin → Install a third-party plugin**。
-2. 填入上面的 GitHub Release `.tgz` 链接（或本地 `.tgz` 路径 / 发布后的 npm 包名），点击安装并按提示重启即可。
+2. 填入 `github:suspace-lab/dsh-plugin-swarm#v0.1.0`（或发布到 npm 后的包名 `dsh-plugin-swarm`），点击安装并按提示重启即可。
 
 ### 方式 C：开发模式链接本地源码目录
 
