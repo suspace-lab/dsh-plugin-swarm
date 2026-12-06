@@ -292,170 +292,175 @@ export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactEle
         </form>
       )}
 
-      {/* Roster */}
-      <div className="dsh-swarm-roster">
-        {view.members.map(member => (
-          <div
-            key={member.name}
-            className="dsh-swarm-member"
-            data-killed={member.state === 'killed' ? 'true' : 'false'}
-          >
-            <div className="dsh-swarm-member-main">
-              <span className="dsh-swarm-dot" data-state={member.state} title={member.state} />
-              <div className="dsh-swarm-member-meta">
-                <div className="dsh-swarm-member-name">
-                  <span>@{member.name}</span>
-                  <span style={{ fontSize: 10.5, opacity: 0.65, fontWeight: 400 }}>
-                    {member.state} · {member.workspaceMode}
-                    {member.gitBranch ? ` (${member.gitBranch.split('/').pop()})` : ''}
-                  </span>
-                </div>
-                <div className="dsh-swarm-member-sub" title={member.workspacePath}>
-                  {member.modelLabel}
-                </div>
-              </div>
-            </div>
-            <div className="dsh-swarm-member-actions">
-              {member.state !== 'killed' && models.length > 0 && member.state !== 'working' && (
-                <select
-                  className="dsh-swarm-select"
-                  value={member.modelLabel}
-                  disabled={busy}
-                  title="Hot-switch model (keeps conversation history)"
-                  onChange={e => { handleSwitchModel(member, e.target.value) }}
-                >
-                  {!models.some(m => m.display === member.modelLabel) && (
-                    <option value={member.modelLabel}>{member.modelLabel}</option>
-                  )}
-                  {models.map(m => (
-                    <option key={m.display} value={m.display}>{m.display}</option>
-                  ))}
-                </select>
-              )}
-              {member.state !== 'killed' && (
-                <button
-                  type="button"
-                  className="dsh-swarm-btn"
-                  onClick={() => { insertMention(member.name) }}
-                  title={`Mention @${member.name}`}
-                >
-                  @
-                </button>
-              )}
-              {member.state === 'working' && (
-                <button
-                  type="button"
-                  className="dsh-swarm-btn"
-                  disabled={busy}
-                  onClick={() => { handleInterrupt(member.name) }}
-                  title="Pause current turn"
-                >
-                  Stop
-                </button>
-              )}
-              {member.role === 'worker' && member.state !== 'killed' && (
-                <button
-                  type="button"
-                  className="dsh-swarm-btn dsh-swarm-btn-danger"
-                  disabled={busy}
-                  onClick={() => { handleKill(member.name) }}
-                  title="Permanently kill worker and remove isolated workspace"
-                >
-                  Kill
-                </button>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Filter bar */}
-      <div style={{ padding: '6px 12px 0', display: 'flex', gap: 4, flexWrap: 'wrap', flexShrink: 0 }}>
-        <button
-          type="button"
-          className="dsh-swarm-chip"
-          style={filterMember === null ? { borderColor: '#4d6bfe', color: '#4d6bfe' } : undefined}
-          onClick={() => { setFilterMember(null) }}
-        >
-          All ({view.posts.length})
-        </button>
-        {view.members.map(m => (
-          <button
-            key={m.name}
-            type="button"
-            className="dsh-swarm-chip"
-            style={filterMember === m.name ? { borderColor: '#4d6bfe', color: '#4d6bfe' } : undefined}
-            onClick={() => { setFilterMember(cur => (cur === m.name ? null : m.name)) }}
-          >
-            @{m.name}
-          </button>
-        ))}
-      </div>
-
-      {/* Shared Message Board */}
-      <div className="dsh-swarm-board">
-        {visiblePosts.length === 0 ? (
-          <div style={{ opacity: 0.6, fontSize: 12, textAlign: 'center', padding: 16 }}>
-            No messages on the board yet. Post below with <code>@worker</code> or <code>@coordinator</code>.
-          </div>
-        ) : (
-          visiblePosts.map(post => (
-            <div key={post.id} className="dsh-swarm-post" data-kind={post.kind}>
-              <div className="dsh-swarm-post-head">
-                <span className="dsh-swarm-author" data-role={post.authorRole}>
-                  #{post.seq} @{post.author}
-                  {post.kind !== 'message' ? ` · ${post.kind}` : ''}
-                </span>
-                <span style={{ opacity: 0.55 }}>{formatTime(post.timestamp)}</span>
-              </div>
-              <div className="dsh-swarm-post-body">
-                {renderWithMentions(post.content)}
-              </div>
-            </div>
-          ))
-        )}
-        <div ref={boardEndRef} />
-      </div>
-
-      {/* Composer */}
-      <div className="dsh-swarm-composer">
-        <div className="dsh-swarm-chips">
-          <button type="button" className="dsh-swarm-chip" onClick={() => { insertMention('all') }}>
-            @all
-          </button>
-          {activeMembers.map(m => (
-            <button
-              key={m.name}
-              type="button"
-              className="dsh-swarm-chip"
-              onClick={() => { insertMention(m.name) }}
+      {/* Responsive body: stacked in sidebar, side-by-side in wide conversation tab */}
+      <div className="dsh-swarm-layout">
+        {/* Roster */}
+        <div className="dsh-swarm-roster">
+          {view.members.map(member => (
+            <div
+              key={member.name}
+              className="dsh-swarm-member"
+              data-killed={member.state === 'killed' ? 'true' : 'false'}
             >
-              @{m.name}
-            </button>
+              <div className="dsh-swarm-member-main">
+                <span className="dsh-swarm-dot" data-state={member.state} title={member.state} />
+                <div className="dsh-swarm-member-meta">
+                  <div className="dsh-swarm-member-name">
+                    <span>@{member.name}</span>
+                    <span style={{ fontSize: 10.5, opacity: 0.65, fontWeight: 400 }}>
+                      {member.state} · {member.workspaceMode}
+                      {member.gitBranch ? ` (${member.gitBranch.split('/').pop()})` : ''}
+                    </span>
+                  </div>
+                  <div className="dsh-swarm-member-sub" title={member.workspacePath}>
+                    {member.modelLabel}
+                  </div>
+                </div>
+              </div>
+              <div className="dsh-swarm-member-actions">
+                {member.state !== 'killed' && models.length > 0 && member.state !== 'working' && (
+                  <select
+                    className="dsh-swarm-select"
+                    value={member.modelLabel}
+                    disabled={busy}
+                    title="Hot-switch model (keeps conversation history)"
+                    onChange={e => { handleSwitchModel(member, e.target.value) }}
+                  >
+                    {!models.some(m => m.display === member.modelLabel) && (
+                      <option value={member.modelLabel}>{member.modelLabel}</option>
+                    )}
+                    {models.map(m => (
+                      <option key={m.display} value={m.display}>{m.display}</option>
+                    ))}
+                  </select>
+                )}
+                {member.state !== 'killed' && (
+                  <button
+                    type="button"
+                    className="dsh-swarm-btn"
+                    onClick={() => { insertMention(member.name) }}
+                    title={`Mention @${member.name}`}
+                  >
+                    @
+                  </button>
+                )}
+                {member.state === 'working' && (
+                  <button
+                    type="button"
+                    className="dsh-swarm-btn"
+                    disabled={busy}
+                    onClick={() => { handleInterrupt(member.name) }}
+                    title="Pause current turn"
+                  >
+                    Stop
+                  </button>
+                )}
+                {member.role === 'worker' && member.state !== 'killed' && (
+                  <button
+                    type="button"
+                    className="dsh-swarm-btn dsh-swarm-btn-danger"
+                    disabled={busy}
+                    onClick={() => { handleKill(member.name) }}
+                    title="Permanently kill worker and remove isolated workspace"
+                  >
+                    Kill
+                  </button>
+                )}
+              </div>
+            </div>
           ))}
         </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <textarea
-            className="dsh-swarm-textarea"
-            style={{ minHeight: 42, flex: 1 }}
-            placeholder="Post to the shared board (e.g. @worker-1 please rebase and re-run tests)…"
-            value={draft}
-            onChange={e => { setDraft(e.target.value) }}
-            onKeyDown={e => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                e.preventDefault()
-                handleSendPost()
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="dsh-swarm-btn dsh-swarm-btn-primary"
-            disabled={busy || !draft.trim()}
-            onClick={handleSendPost}
-          >
-            Post
-          </button>
+
+        <div className="dsh-swarm-feed-col">
+          {/* Filter bar */}
+          <div style={{ padding: '6px 12px 0', display: 'flex', gap: 4, flexWrap: 'wrap', flexShrink: 0 }}>
+            <button
+              type="button"
+              className="dsh-swarm-chip"
+              style={filterMember === null ? { borderColor: '#4d6bfe', color: '#4d6bfe' } : undefined}
+              onClick={() => { setFilterMember(null) }}
+            >
+              All ({view.posts.length})
+            </button>
+            {view.members.map(m => (
+              <button
+                key={m.name}
+                type="button"
+                className="dsh-swarm-chip"
+                style={filterMember === m.name ? { borderColor: '#4d6bfe', color: '#4d6bfe' } : undefined}
+                onClick={() => { setFilterMember(cur => (cur === m.name ? null : m.name)) }}
+              >
+                @{m.name}
+              </button>
+            ))}
+          </div>
+
+          {/* Shared Message Board */}
+          <div className="dsh-swarm-board">
+            {visiblePosts.length === 0 ? (
+              <div style={{ opacity: 0.6, fontSize: 12, textAlign: 'center', padding: 16 }}>
+                No messages on the board yet. Post below with <code>@worker</code> or <code>@coordinator</code>.
+              </div>
+            ) : (
+              visiblePosts.map(post => (
+                <div key={post.id} className="dsh-swarm-post" data-kind={post.kind}>
+                  <div className="dsh-swarm-post-head">
+                    <span className="dsh-swarm-author" data-role={post.authorRole}>
+                      #{post.seq} @{post.author}
+                      {post.kind !== 'message' ? ` · ${post.kind}` : ''}
+                    </span>
+                    <span style={{ opacity: 0.55 }}>{formatTime(post.timestamp)}</span>
+                  </div>
+                  <div className="dsh-swarm-post-body">
+                    {renderWithMentions(post.content)}
+                  </div>
+                </div>
+              ))
+            )}
+            <div ref={boardEndRef} />
+          </div>
+
+          {/* Composer */}
+          <div className="dsh-swarm-composer">
+            <div className="dsh-swarm-chips">
+              <button type="button" className="dsh-swarm-chip" onClick={() => { insertMention('all') }}>
+                @all
+              </button>
+              {activeMembers.map(m => (
+                <button
+                  key={m.name}
+                  type="button"
+                  className="dsh-swarm-chip"
+                  onClick={() => { insertMention(m.name) }}
+                >
+                  @{m.name}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <textarea
+                className="dsh-swarm-textarea"
+                style={{ minHeight: 42, flex: 1 }}
+                placeholder="Post to the shared board (e.g. @worker-1 please rebase and re-run tests)…"
+                value={draft}
+                onChange={e => { setDraft(e.target.value) }}
+                onKeyDown={e => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault()
+                    handleSendPost()
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="dsh-swarm-btn dsh-swarm-btn-primary"
+                disabled={busy || !draft.trim()}
+                onClick={handleSendPost}
+              >
+                Post
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

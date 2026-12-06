@@ -68,6 +68,7 @@ describe('built DSH artifacts verification', () => {
 
     ;(exportsObj.apply as (ctx: unknown) => void)(mockClientCtx)
     expect(registeredTabs).toHaveLength(1)
+    expect(registeredSlots).toContain('conversation.view')
     expect(registeredSlots).toContain('sidebar.right.pane.tab')
     expect(registeredSlots).toContain('sidebar.right.pane.tab.title')
     expect(registeredSlots).toContain('conversation.session.panel.section')

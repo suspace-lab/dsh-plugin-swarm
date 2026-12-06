@@ -12,10 +12,39 @@ const CSS_TEXT = `
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  width: 100%;
+  container-type: inline-size;
   font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   font-size: 13px;
   color: var(--color-text-primary, inherit);
   background: var(--color-bg-primary, transparent);
+}
+
+.dsh-swarm-layout {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.dsh-swarm-feed-col {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+@container (min-width: 720px) {
+  .dsh-swarm-layout {
+    flex-direction: row;
+  }
+  .dsh-swarm-roster {
+    width: 300px;
+    max-height: none;
+    border-bottom: none;
+    border-right: 1px solid var(--color-border-subtle, rgba(128, 128, 128, 0.2));
+  }
 }
 
 .dsh-swarm-header {

@@ -50,9 +50,20 @@ export const inject = ['slots']
 export function apply(ctx: DshClientContext): void {
   ctx.effect(() => installSwarmStyles(), 'dsh-plugin-swarm: styles')
 
+  // 1. Main Conversation View Tab (appears right next to 对话 / 轨迹)
+  ctx.slots?.inject('conversation.view', () => ctx.slots!.register(
+    {
+      name: 'conversation.view',
+      id: 'swarm',
+      order: 20,
+      label: () => 'Swarm',
+    },
+    SwarmTabBody,
+  ))
+
   let openSwarmBoardForSession: ((sessionId: string) => void) | undefined
 
-  // 1. Right Sidebar Tab (compatible with DSH 0.2.2-rc.x and 0.2.3-alpha.x)
+  // 2. Right Sidebar Tab (compatible with DSH 0.2.2-rc.x and 0.2.3-alpha.x)
   ctx.inject(['sidebarRightTabs', 'sidebarRight', 'slots'], (scope) => {
     openSwarmBoardForSession = (sessionId: string) => {
       if (scope.sidebarRight?.isExpanded && !scope.sidebarRight.isExpanded()) {
