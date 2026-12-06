@@ -238,7 +238,7 @@ export class SwarmService {
 
   /** List available models across all registered DSH LLM providers. */
   async listModels(caller: DshAgent, all = false): Promise<SwarmModelOption[]> {
-    const llm = this.ctx.llm ?? this.ctx.get<DshHostContext['llm']>('llm')
+    const llm = this.ctx.get<DshHostContext['llm']>('llm')
     const current = this.modelRefOf(caller)
     const results: SwarmModelOption[] = []
     const seen = new Set<string>()
@@ -804,7 +804,7 @@ export class SwarmService {
   }
 
   private cwdOf(agent: DshAgent): string {
-    const wd = this.ctx.workingDirectory ?? this.ctx.get<DshHostContext['workingDirectory']>('workingDirectory')
+    const wd = this.ctx.get<DshHostContext['workingDirectory']>('workingDirectory')
     return wd?.get(agent.session) ?? agent.session.header.cwd ?? process.cwd()
   }
 

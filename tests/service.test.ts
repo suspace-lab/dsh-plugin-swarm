@@ -203,8 +203,22 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
     for (const fn of listeners.get(event) ?? []) fn(...args)
   }
 
+  // Enforce Cordis 4 strict inject rules: direct property access on un-injected services throws.
+  const injectedSet = new Set([
+    'agents', 'sessions', 'sessionProjections', 'subagents', 'tools', 'systemPrompt',
+    'get', 'on', 'effect', 'inject', 'provide',
+  ])
+  const strictCtx = new Proxy(ctx, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && !injectedSet.has(prop)) {
+        throw new Error(`cannot get property ${JSON.stringify(prop)} without inject`)
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+
   return {
-    ctx,
+    ctx: strictCtx,
     root,
     agents,
     tools,

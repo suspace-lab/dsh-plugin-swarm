@@ -31,11 +31,11 @@ Antigravity 风格的多智能体 **Swarm** 编排插件，专为 **DeepSeek Har
 3. 粘贴以下任一地址并点击安装（推荐第一个，直接拉取预构建 `.tgz`，无需克隆仓库或审批 build 脚本）：
    - **GitHub Release 预构建包（推荐）**：
      ```text
-     https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.1.0/dsh-plugin-swarm-0.1.0.tgz
+     https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.1.1/dsh-plugin-swarm-0.1.1.tgz
      ```
    - **GitHub 仓库标签**：
      ```text
-     github:suspace-lab/dsh-plugin-swarm#v0.1.0
+     github:suspace-lab/dsh-plugin-swarm#v0.1.1
      ```
    - **本机绝对路径**（克隆仓库到本地后）：
      ```text
@@ -46,7 +46,7 @@ Antigravity 风格的多智能体 **Swarm** 编排插件，专为 **DeepSeek Har
 ### 方式 B：命令行安装（仅限 `web` 或自定义 profile）
 
 ```bash
-dsh plugin --profile web add https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.1.0/dsh-plugin-swarm-0.1.0.tgz
+dsh plugin --profile web add https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.1.1/dsh-plugin-swarm-0.1.1.tgz
 ```
 
 > 卸载：桌面端在 **Plugins** 页面直接卸载；CLI profile 使用 `dsh plugin --profile web remove dsh-plugin-swarm`。

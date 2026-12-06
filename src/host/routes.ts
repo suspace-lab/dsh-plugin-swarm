@@ -22,7 +22,7 @@ function jsonResponse<T>(body: SwarmHttpResponse<T>, status = 200): Response {
 
 export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): void {
   ctx.inject(['connection'], (connCtx) => {
-    const connection = connCtx.connection ?? connCtx.get<DshHostContext['connection']>('connection')
+    const connection = connCtx.get<DshHostContext['connection']>('connection')
     if (!connection) return
 
     const lifetime = new AbortController()

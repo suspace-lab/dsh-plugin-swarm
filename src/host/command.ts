@@ -8,12 +8,13 @@
  *   /swarm <goal / task...>    -> activate Swarm and instruct coordinator to orchestrate workers
  */
 
+import { randomUUID } from 'node:crypto'
 import type { DshHostContext } from '../shared/types.ts'
 import type { SwarmService } from './service.ts'
 
 export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): void {
   ctx.inject(['commands'], (commandCtx) => {
-    const commands = commandCtx.commands ?? commandCtx.get<DshHostContext['commands']>('commands')
+    const commands = commandCtx.get<DshHostContext['commands']>('commands')
     if (!commands) return
 
     commands.register({
@@ -69,7 +70,7 @@ export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): 
 
         if (typeof root.steer === 'function') {
           root.steer({
-            id: `swarm-cmd-${Date.now()}`,
+            id: randomUUID(),
             role: 'user',
             content: [
               ...attachments,
