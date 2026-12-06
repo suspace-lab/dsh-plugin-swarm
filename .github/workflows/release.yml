@@ -83,15 +83,16 @@ jobs:
           {
             echo "Automated release of \`dsh-plugin-swarm\` (\`${TAG}\`) for DeepSeek Harness Desktop (\`/Applications/DeepSeek Harness.app\`) and WebUI."
             echo ""
-            echo "### Install into DeepSeek Harness Desktop"
-            echo "Quit DeepSeek Harness first (\`⌘Q\`), then run:"
+            echo "### Install into DeepSeek Harness Desktop (\`/Applications/DeepSeek Harness.app\`)"
+            echo "Open **Plugins → Add plugin → Install a third-party plugin** and paste:"
             echo ""
+            echo '```text'
+            echo "https://github.com/${REPO}/releases/download/${TAG}/${TARBALL}"
+            echo '```'
+            echo ""
+            echo "### Install via CLI (\`web\` profile)"
             echo '```bash'
-            echo "# Direct tarball install (prebuilt, no build scripts):"
-            echo "dsh plugin --profile desktop add https://github.com/${REPO}/releases/download/${TAG}/${TARBALL}"
-            echo ""
-            echo "# Or via GitHub tag:"
-            echo "dsh plugin --profile desktop add github:${REPO}#${TAG}"
+            echo "dsh plugin --profile web add https://github.com/${REPO}/releases/download/${TAG}/${TARBALL}"
             echo '```'
           } > release-notes.md
 
