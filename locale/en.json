@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Swarm Multi-Agent Board",
+    "title": "Swarm Multi-Agent",
     "description": "Coordinate parallel agents on a shared message board with @mention wakeups, git worktree isolation, and hot model switching."
   }
 }
