@@ -223,7 +223,11 @@ describe('workspace isolation manager', () => {
     await writeFile(join(dirtyShare.workspacePath, 'wip.txt'), 'uncommitted\n', 'utf8')
     await writeFile(join(unmergedBranch.workspacePath, 'feature.txt'), 'committed-not-merged\n', 'utf8')
     await execFileAsync('git', ['add', 'feature.txt'], { cwd: unmergedBranch.workspacePath })
-    await execFileAsync('git', ['commit', '-m', 'unmerged clone commit'], { cwd: unmergedBranch.workspacePath })
+    await execFileAsync(
+      'git',
+      ['-c', 'user.email=test@example.com', '-c', 'user.name=Test User', 'commit', '-m', 'unmerged clone commit'],
+      { cwd: unmergedBranch.workspacePath },
+    )
 
     // Safe default: removes only the clean orphan and skips both dirty/unmerged workspaces
     const safeResult = await cleanupOrphanWorkspaces({
