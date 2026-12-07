@@ -196,3 +196,42 @@ export function resolveDispatchTargets(
   }
   return targets
 }
+
+/**
+ * Check whether a board post begins with a `[done]` completion marker
+ * (optionally preceded by one or more `@mention` tokens, e.g. `@coordinator [done] ...`).
+ */
+export function isDonePost(content: string): boolean {
+  return /^(?:\s*@[a-zA-Z0-9][a-zA-Z0-9_-]{0,23})*\s*\[done\](?:\s|$|[:.,;!?-])/i.test(content)
+}
+
+/**
+ * Pick an unused replacement roster name derived from `originalName`
+ * (e.g. `coder` -> `coder-2`, `coder-2` -> `coder-3`), respecting the
+ * 24-character limit and killed-name immutability.
+ */
+export function suggestReplacementName(originalName: string, usedNames: ReadonlySet<string>): string {
+  const lowerUsed = new Set<string>()
+  for (const name of usedNames) lowerUsed.add(name.toLowerCase())
+
+  const match = originalName.trim().toLowerCase().match(/^(.+?)(?:-(\d+))?$/)
+  const rawBase = match?.[1] || 'worker'
+  const startNum = match?.[2] ? Math.max(2, Number(match[2]) + 1) : 2
+
+  for (let num = startNum; num < startNum + 1000; num += 1) {
+    const suffix = `-${num}`
+    const maxBaseLen = Math.max(1, 24 - suffix.length)
+    const base = rawBase.slice(0, maxBaseLen).replace(/[-_]+$/, '') || 'w'
+    const candidate = `${base}${suffix}`
+    if (!lowerUsed.has(candidate) && validateWorkerName(candidate).ok) {
+      return candidate
+    }
+  }
+
+  // Fallback guaranteed unique within 24 chars.
+  for (let i = 1; i < 10_000; i += 1) {
+    const candidate = `w-${i}`
+    if (!lowerUsed.has(candidate)) return candidate
+  }
+  return `w-${Date.now().toString(36).slice(-6)}`
+}

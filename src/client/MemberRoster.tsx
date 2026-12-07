@@ -12,7 +12,9 @@ export interface MemberRosterProps {
   readonly onFilter: (name: string | null) => void
   readonly onMention: (name: string) => void
   readonly onModel: (member: SwarmMemberView, model: string) => void
+  readonly onResume: (name: string) => void
   readonly onKill: (name: string) => void
+  readonly onPruneDone: () => void
   readonly onInterrupt: (name: string) => void
 }
 
@@ -37,14 +39,18 @@ interface RowProps {
   readonly onFilter: (name: string | null) => void
   readonly onMention: (name: string) => void
   readonly onModel: (member: SwarmMemberView, model: string) => void
+  readonly onResume: (name: string) => void
   readonly onKill: (name: string) => void
   readonly onInterrupt: (name: string) => void
 }
 
 const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
-  const { member: m, models, selected, pending, onFilter, onMention, onModel, onKill, onInterrupt } = props
+  const { member: m, models, selected, pending, onFilter, onMention, onModel, onResume, onKill, onInterrupt } = props
   const [confirmKill, setConfirmKill] = useState(false)
   const killed = m.state === 'killed'
+  const failed = !killed && m.phase === 'failed'
+  const done = !killed && !failed && m.doneSeq !== undefined && m.state !== 'working'
+  const canResume = !killed && m.role === 'worker' && (m.state === 'stopped' || failed)
   const unread = typeof m.unread === 'number' ? m.unread : 0
 
   useEffect(() => {
@@ -74,6 +80,16 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
         <div className="sw-member-line">
           <span className="sw-member-name">{m.name}</span>
           {m.role === 'coordinator' && <span className="sw-tag sw-tag-accent">lead</span>}
+          {failed && (
+            <span className="sw-tag sw-tag-danger" title={m.lastError ?? m.lastStopReason ?? 'Stopped abnormally'}>
+              failed
+            </span>
+          )}
+          {done && (
+            <span className="sw-tag sw-tag-ok" title={`Reported [done] at #${m.doneSeq}`}>
+              done
+            </span>
+          )}
           <span className="sw-state-text" data-state={m.state}>{STATE_LABEL[m.state]}</span>
         </div>
         <div className="sw-member-sub">
@@ -107,6 +123,17 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
                 {models.map(o => <option key={o.display} value={o.display}>{o.display}</option>)}
               </select>
             </label>
+          )}
+          {canResume && (
+            <button
+              type="button"
+              className="sw-icon-btn"
+              title={failed ? `Resume @${m.name} in place (${m.lastError ?? m.lastStopReason ?? 'failed'})` : `Resume stopped @${m.name} in place`}
+              disabled={pending}
+              onClick={() => { onResume(m.name) }}
+            >
+              <Icon.Play />
+            </button>
           )}
           {m.state === 'working' && (
             <button type="button" className="sw-icon-btn" title="Stop current turn" disabled={pending} onClick={() => { onInterrupt(m.name) }}>
@@ -147,6 +174,7 @@ export function MemberRoster(props: MemberRosterProps): React.ReactElement {
 
   const live = members.filter(m => m.state !== 'killed')
   const killed = members.filter(m => m.state === 'killed')
+  const doneCount = live.filter(m => m.role === 'worker' && m.doneSeq !== undefined && m.state !== 'working').length
   const sorted = [...live].sort((a, b) => {
     if (a.role !== b.role) return a.role === 'coordinator' ? -1 : 1
     return (STATE_ORDER[a.state] ?? 9) - (STATE_ORDER[b.state] ?? 9) || a.name.localeCompare(b.name)
@@ -177,14 +205,30 @@ export function MemberRoster(props: MemberRosterProps): React.ReactElement {
               onFilter={props.onFilter}
               onMention={props.onMention}
               onModel={props.onModel}
+              onResume={props.onResume}
               onKill={props.onKill}
               onInterrupt={props.onInterrupt}
             />
           ))}
-          {killed.length > 0 && (
-            <button type="button" className="sw-link-btn" onClick={() => { setShowKilled(v => !v) }}>
-              {showKilled ? 'Hide' : 'Show'} {killed.length} killed
-            </button>
+          {(killed.length > 0 || doneCount > 0) && (
+            <div className="sw-roster-foot">
+              {doneCount > 0 && (
+                <button
+                  type="button"
+                  className="sw-link-btn"
+                  disabled={pending.has('prune-done')}
+                  title="Retire finished [done] workers with clean workspaces to free slots"
+                  onClick={props.onPruneDone}
+                >
+                  Prune {doneCount} done
+                </button>
+              )}
+              {killed.length > 0 && (
+                <button type="button" className="sw-link-btn" onClick={() => { setShowKilled(v => !v) }}>
+                  {showKilled ? 'Hide' : 'Show'} {killed.length} killed
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

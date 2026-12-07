@@ -7,6 +7,7 @@ import type {
   DshAgent,
   DshHostContext,
   DshToolDefinition,
+  SwarmKillFilter,
   SwarmWorkspaceMode,
 } from '../shared/types.ts'
 import type { SwarmService } from './service.ts'
@@ -52,6 +53,16 @@ function asWorkspaceMode(value: unknown): SwarmWorkspaceMode | undefined {
   throw new Error(`Invalid workspace mode ${JSON.stringify(value)}; expected "inherit", "share", or "branch".`)
 }
 
+function asKillFilter(value: unknown): SwarmKillFilter | undefined {
+  if (value === undefined) return undefined
+  if (value === 'done' || value === 'failed' || value === 'stopped') return value
+  throw new Error(`Invalid kill filter ${JSON.stringify(value)}; expected "done", "failed", or "stopped".`)
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined
+}
+
 export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): void {
   const swarmTool: DshToolDefinition = {
     name: 'swarm',
@@ -63,10 +74,12 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
       + 'pass `workspace: "share"` for authors editing/building in parallel (isolated git worktree starting from `HEAD`; uncommitted working-tree edits are not copied), `"branch"` for an isolated clone, or omit (`"inherit"`) for readers and verifiers; '
       + 'pass `fork: "<member>"` (or `"coordinator"`) to inherit that member\'s conversation history; '
       + 'leave `model` unset to run on your own model unless the user asks for another; '
-      + '`status` lists every member, its model, workspace, cursors (`lastReadSeq`, `unread`), live state (`working`, `waiting`, `stopped`, `killed`), and any stall warning (optionally pass `since` to inspect board posts after `#since`); '
+      + '`status` lists every member, its model, workspace, cursors (`lastReadSeq`, `unread`), live state (`working`, `waiting`, `stopped`, `killed`), health (`phase`, `lastError`, `doneSeq`), reclaimable slots, and any stall warning (optionally pass `since` to inspect board posts after `#since`); '
       + '`models` lists available LLM routes (`all: true` for full catalog); '
       + '`model` hot-switches a waiting worker (or yourself) to another model while preserving conversation history — use when a member hits quota/capacity/model issues or the user asks (state `reason`), never `kill` and `add` instead; '
-      + '`kill` permanently destroys a worker (or shard group prefix such as `coder` -> `coder-1..k`) and deletes its `share`/`branch` workspace (land/merge work first; push to remote only if the user asks; never use `kill` as a pause since `waiting` costs nothing; killing a worker does NOT kill helpers it added; killed names cannot be reused); '
+      + '`resume` revives a `stopped`, `failed`, or idle worker in place (0 extra slots, keeping its session and workspace; optionally pass `message` or `model`); '
+      + '`replace` atomically retires a live worker (typically `failed`/`stopped`) and spawns a fresh replacement (auto-named `<name>-2` or `new_name`) with board handover and inherited `share`/`branch` workspace by default (`preserve_workspace: true`) at **0 net slots** (works even at full worker capacity); '
+      + '`kill` permanently retires one or more workers (`name` or shard group prefix like `coder`, batch `names[]`, or `filter: "done" | "failed" | "stopped"`) to free worker slots and delete isolated workspaces (protects dirty/unmerged `share`/`branch` worktrees unless `force: true`; land/merge first; keep `waiting` workers if more follow-up work is coming, but proactively `kill` finished `[done]` or unneeded failed workers so slots never fill up; killing a worker does NOT kill helpers it added; killed names cannot be reused); '
       + '`title` names the swarm for the UI (coordinator only).',
     parameters: {
       type: 'object',
@@ -75,25 +88,51 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'models', 'add', 'model', 'kill', 'title'],
+          enum: ['status', 'models', 'add', 'model', 'resume', 'replace', 'kill', 'title'],
           description: 'Lifecycle action to perform.',
         },
         name: {
           type: 'string',
-          description: 'Worker roster name (lowercase a-z, 0-9, -, _, max 24 chars) for add, model, or kill.',
+          description: 'Worker roster name (lowercase a-z, 0-9, -, _, max 24 chars) for add, model, resume, replace, or kill.',
+        },
+        names: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'For `kill`: batch list of worker names (or shard group prefixes) to retire in one call.',
+        },
+        new_name: {
+          type: 'string',
+          description: 'Optional for `replace`: explicit roster name for the replacement worker (defaults to `<name>-2`, etc.).',
         },
         brief: {
           type: 'string',
-          description: 'Public assignment posted on the board for `add`: what the worker owns and what done looks like.',
+          description: 'Public assignment posted on the board for `add` (or optional updated assignment for `replace`).',
+        },
+        message: {
+          type: 'string',
+          description: 'Optional recovery instruction for `resume` (defaults to an automatic continuation prompt with error/workspace context).',
         },
         model: {
           type: 'string',
-          description: 'Model route (`provider/model`, model id, or display name) for `add` or `model`.',
+          description: 'Model route (`provider/model`, model id, or display name) for `add`, `model`, `resume`, or `replace`.',
         },
         workspace: {
           type: 'string',
           enum: ['inherit', 'share', 'branch'],
           description: 'Workspace mode for `add`: inherit (shared cwd), share (git worktree), branch (isolated clone).',
+        },
+        preserve_workspace: {
+          type: 'boolean',
+          description: 'For `replace`: inherit the retired worker\'s isolated `share`/`branch` workspace and in-progress edits (default true).',
+        },
+        filter: {
+          type: 'string',
+          enum: ['done', 'failed', 'stopped'],
+          description: 'For `kill`: batch-retire live workers matching this state ("done" = reported [done] & idle; "failed" = abnormal exit/wake error; "stopped" = unloaded). Skips dirty/unmerged workspaces unless `force: true`.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'For `kill`: force-delete isolated workspaces even if they have uncommitted changes or unmerged commits (default false).',
         },
         fork: {
           type: 'string',
@@ -149,17 +188,36 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           const selectedPosts = since !== undefined
             ? view.posts.filter(p => p.seq > since).slice(0, 50)
             : view.posts.slice(-10)
+          const liveWorkers = view.members.filter(m => m.role === 'worker' && m.state !== 'killed')
+          const doneWorkers = liveWorkers.filter(m => m.doneSeq !== undefined && m.state !== 'working').map(m => m.name)
+          const failedWorkers = liveWorkers.filter(m => m.phase === 'failed').map(m => m.name)
+          const stoppedWorkers = liveWorkers.filter(m => m.state === 'stopped' && m.phase !== 'failed').map(m => m.name)
           return JSON.stringify({
             active: view.active,
             title: view.title,
             head: view.head,
             totalPosts: view.totalPosts,
             capacity: `${view.liveWorkers}/${view.maxLiveWorkers} live workers`,
+            ...(doneWorkers.length > 0 || failedWorkers.length > 0 || stoppedWorkers.length > 0
+              ? {
+                  reclaimable: {
+                    ...(doneWorkers.length > 0 ? { done: doneWorkers } : {}),
+                    ...(failedWorkers.length > 0 ? { failed: failedWorkers } : {}),
+                    ...(stoppedWorkers.length > 0 ? { stopped: stoppedWorkers } : {}),
+                  },
+                }
+              : {}),
             ...(view.stallWarning ? { stallWarning: view.stallWarning } : {}),
             members: view.members.map(m => ({
               name: m.name,
               role: m.role,
               state: m.state,
+              ...(m.phase ? { phase: m.phase } : {}),
+              ...(m.doneSeq !== undefined ? { doneSeq: m.doneSeq } : {}),
+              ...(m.lastStopReason ? { lastStopReason: m.lastStopReason } : {}),
+              ...(m.lastError ? { lastError: m.lastError } : {}),
+              ...(m.failureCount ? { failureCount: m.failureCount } : {}),
+              ...(m.replacedBy ? { replacedBy: m.replacedBy } : {}),
               model: m.modelLabel,
               workspace: m.workspaceMode,
               ...(m.gitBranch ? { branch: m.gitBranch } : {}),
@@ -229,19 +287,65 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           return `Switched @${member.name} to model ${member.modelLabel} (conversation history preserved).`
         }
 
+        case 'resume': {
+          const name = asString(args.name)
+          if (!name) throw new Error('`name` is required for action="resume".')
+          const { member, view } = await swarm.resumeWorker(caller, {
+            name,
+            ...(asString(args.message) ? { message: asString(args.message) } : {}),
+            ...(asString(args.model) ? { model: asString(args.model) } : {}),
+          }, exec.signal)
+          return `Resumed @${member.name} [${member.state}] in place (model=${member.modelLabel}, ${view.liveWorkers}/${view.maxLiveWorkers} live).`
+        }
+
+        case 'replace': {
+          const name = asString(args.name)
+          if (!name) throw new Error('`name` is required for action="replace".')
+          const { replaced, replacement, transferredWorkspace, view } = await swarm.replaceWorker(caller, {
+            name,
+            ...(asString(args.new_name) ? { newName: asString(args.new_name) } : {}),
+            ...(asString(args.brief) ? { brief: asString(args.brief) } : {}),
+            ...(asString(args.model) ? { model: asString(args.model) } : {}),
+            ...(asBoolean(args.preserve_workspace) !== undefined ? { preserveWorkspace: asBoolean(args.preserve_workspace) } : {}),
+            ...(asString(args.provider) ? { provider: asString(args.provider) } : {}),
+          }, exec.signal)
+          return `Replaced @${replaced} with @${replacement.name} [${replacement.state}] model=${replacement.modelLabel} workspace=${replacement.workspaceMode}`
+            + `${transferredWorkspace ? ' (inherited isolated workspace)' : ''}`
+            + ` (${view.liveWorkers}/${view.maxLiveWorkers} live, 0 net slots).`
+        }
+
         case 'kill': {
           const name = asString(args.name)
-          if (!name) throw new Error('`name` is required for action="kill".')
-          const { killed, killedNames, cleanedWorkspace, view } = await swarm.killWorker(caller, name)
-          if (killedNames.length === 0) {
-            return `Worker @${killed} was already killed. Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`
+          const names = asStringArray(args.names)
+          const filter = asKillFilter(args.filter)
+          const force = asBoolean(args.force)
+          if (!name && (!names || names.length === 0) && !filter) {
+            throw new Error('Specify `name`, `names`, or `filter` ("done" | "failed" | "stopped") for action="kill".')
           }
-          const formatted = killedNames.map(n => `@${n}`).join(', ')
-          return `Permanently killed ${formatted}${cleanedWorkspace ? ' and removed isolated workspace(s)' : ''}. Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`
+          const { killed, killedNames, skipped, cleanedWorkspace, view } = await swarm.killWorker(caller, {
+            ...(name ? { name } : {}),
+            ...(names ? { names } : {}),
+            ...(filter ? { filter } : {}),
+            ...(force !== undefined ? { force } : {}),
+          })
+          const parts: string[] = []
+          if (killedNames.length > 0) {
+            const formatted = killedNames.map(n => `@${n}`).join(', ')
+            parts.push(`Permanently killed ${formatted}${cleanedWorkspace ? ' and removed isolated workspace(s)' : ''}.`)
+          } else if (name && !filter && (!names || names.length === 0) && skipped.length === 0) {
+            parts.push(`Worker @${killed} was already killed.`)
+          } else {
+            parts.push('No workers were killed.')
+          }
+          if (skipped.length > 0) {
+            parts.push(`Skipped: ${skipped.map(s => `@${s.name} (${s.reason})`).join('; ')}.`)
+          }
+          parts.push(`Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`)
+          return parts.join(' ')
         }
 
         default:
-          throw new Error(`Unknown swarm action ${JSON.stringify(action)}. Expected: status, models, add, model, kill, title.`)
+          throw new Error(`Unknown swarm action ${JSON.stringify(action)}. Expected: status, models, add, model, resume, replace, kill, title.`)
       }
     },
   }

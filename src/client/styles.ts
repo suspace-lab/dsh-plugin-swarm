@@ -240,6 +240,7 @@ const CSS_TEXT = `
 .sw-summary-item[data-state="working"] i { background: var(--sw-working); animation: sw-pulse 1.6s ease-in-out infinite; }
 .sw-summary-item[data-state="waiting"] i { background: var(--sw-waiting); }
 .sw-summary-item[data-state="stopped"] i { background: var(--sw-stopped); }
+.sw-summary-item[data-state="failed"] i { background: var(--sw-danger); }
 
 .sw-capacity {
   display: inline-flex;
@@ -404,6 +405,9 @@ const CSS_TEXT = `
   color: var(--sw-muted);
 }
 .sw-tag-accent { background: var(--sw-accent-soft); color: var(--sw-accent); }
+.sw-tag-danger { background: color-mix(in srgb, var(--sw-danger) 14%, transparent); color: var(--sw-danger); }
+.sw-tag-ok { background: color-mix(in srgb, var(--sw-waiting) 14%, transparent); color: var(--sw-waiting); }
+.sw-roster-foot { display: flex; align-items: center; gap: 10px; padding: 2px 4px 0; }
 
 /* ---------------- Roster ---------------- */
 .sw-section { flex-shrink: 0; border-bottom: 1px solid var(--sw-border); }

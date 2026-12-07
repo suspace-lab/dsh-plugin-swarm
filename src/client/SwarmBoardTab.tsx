@@ -38,9 +38,10 @@ function writePrefs(p: UiPrefs): void {
 }
 
 function StatusSummary({ members }: { readonly members: readonly SwarmMemberView[] }): React.ReactElement {
-  const counts = { working: 0, waiting: 0, stopped: 0 }
+  const counts = { working: 0, waiting: 0, stopped: 0, failed: 0 }
   for (const m of members) {
-    if (m.state === 'working') counts.working += 1
+    if (m.phase === 'failed') counts.failed += 1
+    else if (m.state === 'working') counts.working += 1
     else if (m.state === 'waiting') counts.waiting += 1
     else if (m.state === 'stopped') counts.stopped += 1
   }
@@ -49,7 +50,8 @@ function StatusSummary({ members }: { readonly members: readonly SwarmMemberView
       {counts.working > 0 && <span className="sw-summary-item" data-state="working"><i />{counts.working} working</span>}
       {counts.waiting > 0 && <span className="sw-summary-item" data-state="waiting"><i />{counts.waiting} idle</span>}
       {counts.stopped > 0 && <span className="sw-summary-item" data-state="stopped"><i />{counts.stopped} stopped</span>}
-      {counts.working + counts.waiting + counts.stopped === 0 && <span className="sw-muted">No members yet</span>}
+      {counts.failed > 0 && <span className="sw-summary-item" data-state="failed"><i />{counts.failed} failed</span>}
+      {counts.working + counts.waiting + counts.stopped + counts.failed === 0 && <span className="sw-muted">No members yet</span>}
     </span>
   )
 }
@@ -211,8 +213,14 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
       flashTimerRef.current = setTimeout(() => { setHighlightSeq(null) }, 1800)
     })
   }, [visiblePosts, filterMember, search, prefs.showEvents, updatePrefs, loadToSeq])
+  const handleResume = useCallback((name: string) => {
+    void runAction(name, () => postSwarmAction({ sessionId, action: 'resume', name }))
+  }, [runAction, sessionId])
   const handleKill = useCallback((name: string) => {
-    void runAction(name, () => postSwarmAction({ sessionId, action: 'kill', name }))
+    void runAction(name, () => postSwarmAction({ sessionId, action: 'kill', name, force: true }))
+  }, [runAction, sessionId])
+  const handlePruneDone = useCallback(() => {
+    void runAction('prune-done', () => postSwarmAction({ sessionId, action: 'kill', filter: 'done' }))
   }, [runAction, sessionId])
   const handleInterrupt = useCallback((name: string) => {
     void runAction(name, () => postSwarmAction({ sessionId, action: 'interrupt', name }))
@@ -366,7 +374,9 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
         onFilter={handleFilter}
         onMention={handleMention}
         onModel={handleModel}
+        onResume={handleResume}
         onKill={handleKill}
+        onPruneDone={handlePruneDone}
         onInterrupt={handleInterrupt}
       />
 

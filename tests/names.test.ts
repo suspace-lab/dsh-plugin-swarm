@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   expandRosterNames,
   extractMentions,
+  isDonePost,
   matchesRosterName,
   resolveDispatchTargets,
   resolveGroupTargets,
+  suggestReplacementName,
   validateWorkerName,
 } from '../src/shared/names.ts'
 
@@ -73,5 +75,20 @@ describe('@mention extraction & dispatch targets', () => {
     expect(resolveDispatchTargets(['coder'], 'coder-1', active)).toEqual(['coder-2'])
     expect(resolveGroupTargets('coder', active)).toEqual(['coder-1', 'coder-2'])
     expect(resolveGroupTargets('coder-2', active)).toEqual(['coder-2'])
+  })
+
+  it('detects [done] completion posts and suggests valid unique replacement names', () => {
+    expect(isDonePost('[done] All tests pass.')).toBe(true)
+    expect(isDonePost('@coordinator [done] Auth module ready.')).toBe(true)
+    expect(isDonePost('@coordinator @reviewer [DONE]: merged.')).toBe(true)
+    expect(isDonePost('@coordinator Still working, not [done] yet.')).toBe(false)
+
+    expect(suggestReplacementName('coder', new Set(['coder']))).toBe('coder-2')
+    expect(suggestReplacementName('coder', new Set(['coder', 'coder-2']))).toBe('coder-3')
+    expect(suggestReplacementName('coder-2', new Set(['coder', 'coder-2']))).toBe('coder-3')
+    const longName = 'a'.repeat(24)
+    const suggested = suggestReplacementName(longName, new Set([longName]))
+    expect(suggested.length).toBeLessThanOrEqual(24)
+    expect(validateWorkerName(suggested).ok).toBe(true)
   })
 })

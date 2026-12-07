@@ -9,12 +9,16 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import {
   COORDINATOR_NAME,
   expandRosterNames,
   extractMentions,
+  isDonePost,
   resolveDispatchTargets,
   resolveGroupTargets,
+  suggestReplacementName,
+  validateWorkerName,
 } from '../shared/names.ts'
 import type {
   DshAgent,
@@ -24,6 +28,8 @@ import type {
   DshSubagentActivation,
   DshSubagentRunEndInfo,
   SwarmBoardPost,
+  SwarmKillFilter,
+  SwarmMemberPhase,
   SwarmMemberRecord,
   SwarmMemberState,
   SwarmMemberView,
@@ -43,9 +49,27 @@ import { SwarmStore } from './store.ts'
 import {
   cleanupOrphanWorkspaces,
   cleanupWorkerWorkspace,
+  inspectWorkspaceSafety,
   provisionWorkerWorkspace,
   type OrphanWorkspaceCleanupResult,
 } from './workspace.ts'
+
+const NORMAL_STOP_REASONS = new Set([
+  'completed',
+  'end_turn',
+  'stop',
+  'done',
+  'idle',
+  'success',
+  'pause_turn',
+])
+
+function isAbnormalStopReason(stopReason: string | undefined): boolean {
+  if (!stopReason) return false
+  const normalized = stopReason.trim().toLowerCase()
+  if (!normalized) return false
+  return !NORMAL_STOP_REASONS.has(normalized)
+}
 
 export interface SwarmAddParams {
   readonly name: string
@@ -63,6 +87,37 @@ export interface SwarmModelSwitchParams {
   readonly name?: string
   readonly model: string
   readonly reason?: string
+}
+
+export interface SwarmResumeParams {
+  readonly name: string
+  readonly message?: string
+  readonly model?: string
+}
+
+export interface SwarmReplaceParams {
+  readonly name: string
+  readonly newName?: string
+  readonly brief?: string
+  readonly model?: string
+  readonly preserveWorkspace?: boolean
+  readonly provider?: string
+}
+
+export interface SwarmKillOptions {
+  readonly name?: string
+  readonly names?: readonly string[]
+  readonly filter?: SwarmKillFilter
+  readonly force?: boolean
+  readonly isUser?: boolean
+}
+
+export interface SwarmKillResult {
+  readonly killed: string
+  readonly killedNames: readonly string[]
+  readonly skipped: readonly { readonly name: string; readonly reason: string }[]
+  readonly cleanedWorkspace: boolean
+  readonly view: SwarmView
 }
 
 export interface SwarmReadBoardParams {
@@ -125,6 +180,8 @@ export class SwarmService {
   private readonly activations = new Map<string, DshSubagentActivation>()
   /** Tracks worker sessionIds that explicitly posted during their current turn to avoid duplicate auto-mirrors. */
   private readonly postedInCurrentTurn = new Set<string>()
+  /** Deduplicates crash alerts when both `activation.result` and `subagent/end` fire for the same failure. */
+  private readonly reportedFailureForTurn = new Set<string>()
   /** Tracks board seqs directly delivered to idle members via `sendMessage` for park-guard accounting. */
   private readonly deliveredDirectSeqs = new Map<string, Set<number>>()
   /** Active `swarm_wait` waiters keyed by root sessionId. */
@@ -138,7 +195,11 @@ export class SwarmService {
     private readonly ctx: DshHostContext,
     config: SwarmPluginConfig = {},
   ) {
-    this.maxLiveWorkers = Math.max(1, config.maxLiveWorkers ?? 10)
+    const configuredMax = Math.max(1, config.maxLiveWorkers ?? 10)
+    const hostCap = typeof ctx.subagents.maxActiveSubagents === 'number' && ctx.subagents.maxActiveSubagents >= 1
+      ? ctx.subagents.maxActiveSubagents
+      : undefined
+    this.maxLiveWorkers = hostCap !== undefined ? Math.min(configuredMax, hostCap) : configuredMax
     this.enableWorkspaces = config.enableWorkspaces !== false
     this.defaultSpawnProvider = config.defaultSpawnProvider ?? 'spawn'
     this.defaultForkProvider = config.defaultForkProvider ?? 'fork'
@@ -151,6 +212,10 @@ export class SwarmService {
     await this.store.open(this.ctx)
     this.ctx.effect(() => () => {
       this.rejectAllWaiters('Swarm plugin unloaded.')
+      for (const activation of this.activations.values()) {
+        void activation.dispose().catch(() => undefined)
+      }
+      this.activations.clear()
       return this.store.close()
     }, 'dsh-plugin-swarm: store & waiters')
 
@@ -160,9 +225,11 @@ export class SwarmService {
       void this.handleSubagentEnd(info).catch(() => undefined)
     })
 
-    // Clear the per-turn posted marker whenever a child starts a new activation.
+    // Clear per-turn markers whenever a child starts a new turn.
     this.ctx.on('subagent/start', (info: { readonly id: string }) => {
       this.postedInCurrentTurn.delete(info.id)
+      this.reportedFailureForTurn.delete(info.id)
+      this.markMemberRunning(info.id)
     })
   }
 
@@ -547,9 +614,31 @@ export class SwarmService {
 
     const liveWorkers = state.members.filter(m => m.role === 'worker' && !m.killed)
     if (liveWorkers.length + workerNames.length > state.maxLiveWorkers) {
+      const doneNames = liveWorkers
+        .filter(m => m.doneSeq !== undefined && this.computeMemberState(m) !== 'working')
+        .map(m => `@${m.name}`)
+      const failedNames = liveWorkers
+        .filter(m => m.phase === 'failed')
+        .map(m => `@${m.name}`)
+      const stoppedNames = liveWorkers
+        .filter(m => this.computeMemberState(m) === 'stopped' && m.phase !== 'failed')
+        .map(m => `@${m.name}`)
+      const hints: string[] = []
+      if (doneNames.length > 0) {
+        hints.push(`Finished ([done]): ${doneNames.join(', ')} — free slots with \`swarm({ action: "kill", filter: "done" })\``)
+      }
+      if (failedNames.length > 0) {
+        hints.push(`Failed: ${failedNames.join(', ')} — recover with \`resume\`, hand off with \`replace\` (0 net slots), or free with \`swarm({ action: "kill", filter: "failed" })\``)
+      }
+      if (stoppedNames.length > 0) {
+        hints.push(`Stopped: ${stoppedNames.join(', ')} — revive with \`resume\`, hand off with \`replace\`, or free with \`kill\``)
+      }
+      if (hints.length === 0) {
+        hints.push('Kill finished/unneeded workers first, or use `replace` to swap a worker at 0 net slots')
+      }
       throw new Error(
         `Swarm worker limit reached (${liveWorkers.length}/${state.maxLiveWorkers} live). `
-        + `Cannot add ${workerNames.length} worker(s); kill finished workers first.`,
+        + `Cannot add ${workerNames.length} worker(s). ${hints.join('. ')}.`,
       )
     }
 
@@ -685,7 +774,7 @@ export class SwarmService {
       }
 
       this.activations.set(activation.childId, activation)
-      this.watchActivation(activation)
+      this.watchActivation(root, workerName, activation)
 
       const record: SwarmMemberRecord = {
         name: workerName,
@@ -704,6 +793,7 @@ export class SwarmService {
         lastReadSeq: post.seq,
         lastNudgedSeq: 0,
         wakeMode: 'working',
+        phase: 'running',
       }
       this.updateState(root, current => ({ ...current, active: true, members: upsertMember(current.members, record) }))
       spawnedRecords.push(record)
@@ -760,8 +850,17 @@ export class SwarmService {
       kind: options.kind ?? 'message',
     })
 
+    if (authorRole === 'worker' && (options.kind ?? 'message') === 'message' && isDonePost(trimmed)) {
+      this.recordMemberDone(root, authorName, post.seq)
+    }
+
     // Wake any members currently blocked in `swarm_wait`.
     const wokenByWait = this.notifyWaiters(root, post)
+    for (const wokenName of wokenByWait) {
+      if (options.kind !== 'system') {
+        this.clearMemberDone(root, wokenName)
+      }
+    }
 
     const dispatchTargets = resolveDispatchTargets(mentions, authorName, activeNames)
     const delivered: string[] = [...wokenByWait]
@@ -804,16 +903,26 @@ export class SwarmService {
           )
           delivered.push(targetName)
           deliveredSet.add(targetName)
+          if (target.role === 'worker' && options.kind !== 'system') {
+            this.clearMemberDone(root, targetName)
+            if (target.phase === 'failed' || targetState === 'stopped') {
+              this.recordMemberHealthyRunning(root, targetName)
+            }
+          }
           if (targetState !== 'working') {
             this.recordDirectDelivery(target.sessionId, post.seq)
           }
         }
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        if (target.role === 'worker') {
+          this.recordMemberFailed(root, targetName, 'wake_failed', errMsg)
+        }
         // Record delivery warning without losing the board post.
         this.appendBoardPost(root, {
           author: 'system',
           authorRole: 'system',
-          content: `Could not wake @${targetName}: ${err instanceof Error ? err.message : String(err)}`,
+          content: `Could not wake @${targetName}: ${errMsg}. Try \`swarm({ action: "resume", name: "${targetName}" })\`, \`swarm({ action: "replace", name: "${targetName}" })\` (0 net slots), or \`swarm({ action: "kill", name: "${targetName}" })\`.`,
           mentions: [],
           kind: 'system',
         })
@@ -879,7 +988,7 @@ export class SwarmService {
     } else {
       throw new Error(
         `Worker "${targetName}" is stopped and this DSH runtime does not expose cold subagent model selection. `
-        + `Wake @${targetName} first or upgrade DSH to >=0.2.3.`,
+        + `Use \`swarm({ action: "replace", name: "${targetName}", model: "${params.model}" })\` to switch models while preserving its workspace (0 net slots), or resume @${targetName} first.`,
       )
     }
 
@@ -921,50 +1030,497 @@ export class SwarmService {
   }
 
   /**
-   * Permanently kill a worker (or a numbered shard group `<name>-1..k`) and delete its
-   * provisioned `share`/`branch` workspace. Killing a worker does NOT kill helpers it added.
+   * Attempt to revive a `stopped`, `failed`, or idle worker in place (0 extra slots)
+   * using DSH's cold/hot `sendMessage` resume, preserving its session and workspace.
    */
-  async killWorker(
+  async resumeWorker(
     caller: DshAgent,
-    name: string,
+    params: SwarmResumeParams,
+    signal: AbortSignal,
+    isUser = false,
+  ): Promise<{ readonly member: SwarmMemberView; readonly view: SwarmView }> {
+    const root = this.rootOf(caller)
+    await this.activate(root)
+
+    const state = this.stateOf(root.session)
+    const callerName = isUser ? COORDINATOR_NAME : this.rosterNameOf(caller)
+    const targetName = params.name.trim()
+    const target = state.members.find(m => m.name === targetName)
+
+    if (!target) {
+      throw new Error(`No swarm member named "${targetName}".`)
+    }
+    if (target.role === 'coordinator') {
+      throw new Error('Cannot resume the coordinator.')
+    }
+    if (target.killed) {
+      throw new Error(
+        `Worker "@${targetName}" was permanently killed and cannot be resumed. `
+        + `Use \`swarm({ action: "add", name: "${suggestReplacementName(targetName, new Set(state.members.map(m => m.name)))}", brief: "...", fork: "${targetName}" })\` to continue from its board history.`,
+      )
+    }
+    if (!isUser && callerName !== COORDINATOR_NAME && target.spawnedBy !== callerName) {
+      throw new Error(`Permission denied: @${callerName} may only resume helpers it added (cannot resume @${targetName}).`)
+    }
+
+    const liveState = this.computeMemberState(target)
+    if (liveState === 'working') {
+      throw new Error(`Worker "@${targetName}" is already working. Use \`swarm_post\` with \`@${targetName}\` to steer it.`)
+    }
+
+    // Optional model switch before resuming.
+    let nextModelLabel: string | undefined
+    if (params.model?.trim()) {
+      const nextModel = await this.resolveModelSpec(caller, params.model)
+      const targetAgent = this.ctx.agents.get(target.sessionId)
+      if (typeof this.ctx.subagents.selectModel === 'function') {
+        const authority = isUser
+          ? ({ kind: 'user' } as const)
+          : ({ kind: 'ancestor', agent: callerName === COORDINATOR_NAME ? root : caller } as const)
+        await this.ctx.subagents.selectModel(target.sessionId, nextModel, authority, signal)
+      } else if (targetAgent?.model) {
+        targetAgent.model.select(nextModel)
+        await this.ctx.sessions.flush(targetAgent.session)
+      } else {
+        throw new Error(
+          `Cannot switch model for stopped worker "@${targetName}" in place (runtime lacks cold selectModel). `
+          + `Use \`swarm({ action: "replace", name: "${targetName}", model: "${params.model}" })\` to switch models while preserving its workspace (0 net slots).`,
+        )
+      }
+      this.updateState(root, current => ({
+        ...current,
+        members: patchMember(current.members, targetName, member => ({ ...member, model: nextModel })),
+      }))
+      nextModelLabel = `${nextModel.provider}/${nextModel.model}`
+    }
+
+    // Drop any stale activation handle (do NOT delete the workspace).
+    const staleActivation = this.activations.get(target.sessionId)
+    if (staleActivation && liveState === 'stopped') {
+      this.activations.delete(target.sessionId)
+    }
+    this.reportedFailureForTurn.delete(target.sessionId)
+    this.postedInCurrentTurn.delete(target.sessionId)
+
+    const customMsg = params.message?.trim()
+    const errorContext = target.lastError || target.lastStopReason
+      ? `You previously stopped (${target.lastStopReason ?? 'stopped'}${target.lastError ? `: ${target.lastError}` : ''}). `
+      : ''
+    const wsHint = target.workspaceMode !== 'inherit'
+      ? `Check your workspace at \`${target.workspacePath}\` (\`git status\`) before continuing. `
+      : ''
+    const resumeText = customMsg
+      ? `[Swarm Resume by @${isUser ? 'user' : callerName}${nextModelLabel ? `, model=${nextModelLabel}` : ''}]\n\n${customMsg}\n\n`
+        + `(Read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\` and report progress or \`[done]\` via \`swarm_post\`.)`
+      : `[Swarm Resume by @${isUser ? 'user' : callerName}${nextModelLabel ? `, model=${nextModelLabel}` : ''}] `
+        + `${errorContext}${wsHint}`
+        + `Read any missed board posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\` and continue your assignment. `
+        + `Post progress or \`[done]\` via \`swarm_post\`.`
+
+    try {
+      await this.ctx.subagents.sendMessage(
+        isUser ? root : caller,
+        target.sessionId,
+        [{ type: 'text', text: resumeText }],
+        { signal },
+      )
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      this.recordMemberFailed(root, targetName, 'resume_failed', errMsg)
+      throw new Error(
+        `Failed to resume @${targetName} in place: ${errMsg}. `
+        + `Use \`swarm({ action: "replace", name: "${targetName}" })\` to hand off its work/workspace to a fresh worker (0 net slots), `
+        + `or \`swarm({ action: "kill", name: "${targetName}" })\` to free the slot.`,
+      )
+    }
+
+    this.recordMemberHealthyRunning(root, targetName)
+    this.appendBoardPost(root, {
+      author: 'system',
+      authorRole: 'system',
+      content: `Resumed @${targetName} in place (by @${isUser ? 'user' : callerName}${nextModelLabel ? `, model \`${nextModelLabel}\`` : ''}).`,
+      mentions: [],
+      kind: 'system',
+    })
+
+    const view = await this.getView(root)
+    const updated = view.members.find(m => m.name === targetName)!
+    return { member: updated, view }
+  }
+
+  /**
+   * Atomically retire a live (typically `failed` or `stopped`) worker and hand off its
+   * assignment, board history, and optionally its isolated workspace (`share`/`branch`)
+   * to a fresh replacement worker at 0 net worker slots (works even when at capacity).
+   */
+  async replaceWorker(
+    caller: DshAgent,
+    params: SwarmReplaceParams,
+    signal: AbortSignal,
     isUser = false,
   ): Promise<{
-    readonly killed: string
-    readonly killedNames: readonly string[]
-    readonly cleanedWorkspace: boolean
+    readonly replaced: string
+    readonly replacement: SwarmMemberView
+    readonly transferredWorkspace: boolean
     readonly view: SwarmView
   }> {
     const root = this.rootOf(caller)
+    await this.activate(root)
+
     const state = this.stateOf(root.session)
-    const targetName = name.trim()
-
-    if (targetName === COORDINATOR_NAME) {
-      throw new Error('Cannot kill the coordinator.')
-    }
-
-    const exact = state.members.find(m => m.name === targetName)
-    let targets: SwarmMemberRecord[]
-    if (exact) {
-      if (exact.killed) {
-        return { killed: targetName, killedNames: [], cleanedWorkspace: false, view: await this.getView(root) }
-      }
-      targets = [exact]
-    } else {
-      const liveNames = state.members.filter(m => !m.killed && m.role === 'worker').map(m => m.name)
-      const groupNames = resolveGroupTargets(targetName, liveNames)
-      if (groupNames.length === 0) {
-        throw new Error(`No swarm worker named "${targetName}".`)
-      }
-      targets = groupNames
-        .map(n => state.members.find(m => m.name === n && !m.killed))
-        .filter((m): m is SwarmMemberRecord => m !== undefined)
-    }
-
     const callerName = isUser ? COORDINATOR_NAME : this.rosterNameOf(caller)
+    const callerRecord = state.members.find(m => m.name === callerName)
+    if (!isUser && callerRecord?.killed) {
+      throw new Error(`Permission denied: @${callerName} was killed and cannot replace workers.`)
+    }
+
+    const targetName = params.name.trim()
+    const target = state.members.find(m => m.name === targetName)
+    if (!target) {
+      throw new Error(`No swarm worker named "${targetName}".`)
+    }
+    if (target.role === 'coordinator') {
+      throw new Error('Cannot replace the coordinator.')
+    }
+    if (target.killed) {
+      throw new Error(
+        `Worker "@${targetName}" is already killed. Use \`swarm({ action: "add", name: "${suggestReplacementName(targetName, new Set(state.members.map(m => m.name)))}", brief: "...", fork: "${targetName}" })\` instead.`,
+      )
+    }
+    if (!isUser && callerName !== COORDINATOR_NAME && target.spawnedBy !== callerName) {
+      throw new Error(`Permission denied: @${callerName} may only replace helpers it added (cannot replace @${targetName}).`)
+    }
+
+    const usedNames = new Set(state.members.map(m => m.name))
+    const newName = params.newName?.trim() || suggestReplacementName(targetName, usedNames)
+    const nameCheck = validateWorkerName(newName)
+    if (!nameCheck.ok) throw new Error(nameCheck.error)
+    const existingNew = state.members.find(m => m.name === newName)
+    if (existingNew) {
+      if (existingNew.killed) {
+        throw new Error(`Replacement name "${newName}" was already used and killed; pick an unused name.`)
+      }
+      throw new Error(`Worker "${newName}" already exists in this swarm. Pick a different replacement name.`)
+    }
+
+    const resolvedModel = params.model?.trim()
+      ? await this.resolveModelSpec(caller, params.model)
+      : (target.model ?? this.modelRefOf(caller))
+
+    const preserveWorkspace = params.preserveWorkspace !== false
+    const canTransferWorkspace = preserveWorkspace
+      && target.workspaceMode !== 'inherit'
+      && !target.workspaceTransferred
+      && existsSync(target.workspacePath)
+
+    const baseCwd = this.cwdOf(caller)
+    const assignmentText = params.brief?.trim()
+      || target.brief
+      || `Take over @${targetName}'s assignment and complete it.`
+
+    const authority = isUser
+      ? ({ kind: 'user' } as const)
+      : ({ kind: 'ancestor', agent: callerName === COORDINATOR_NAME ? root : caller } as const)
+
+    // 1. Free the old worker's runtime activation BEFORE starting the replacement so
+    //    DSH's `maxActiveSubagents` slot is also freed at capacity.
+    this.rejectWaitersForMember(root.id, target.name, `Worker @${target.name} is being replaced by @${newName}.`)
+    try {
+      this.ctx.subagents.interrupt(target.sessionId, authority)
+    } catch {
+      // Ignore if already stopped/disposed.
+    }
+    const oldActivation = this.activations.get(target.sessionId)
+    if (oldActivation) {
+      this.activations.delete(target.sessionId)
+      await oldActivation.dispose().catch(() => undefined)
+    }
+    this.deliveredDirectSeqs.delete(target.sessionId)
+    this.postedInCurrentTurn.delete(target.sessionId)
+    this.reportedFailureForTurn.delete(target.sessionId)
+
+    // 2. Provision a workspace only if we are NOT inheriting the old worker's isolated workspace.
+    let workspaceMode: SwarmWorkspaceMode = target.workspaceMode
+    let workspacePath = target.workspacePath
+    let gitBranch = target.gitBranch
+    let provisionedFresh = false
+
+    if (!canTransferWorkspace) {
+      const provisioned = await provisionWorkerWorkspace({
+        mode: target.workspaceMode === 'inherit' || !this.enableWorkspaces ? 'inherit' : target.workspaceMode,
+        baseCwd,
+        sessionId: root.id,
+        workerName: newName,
+        ...(this.workspaceRootDir ? { workspaceRootDir: this.workspaceRootDir } : {}),
+      })
+      workspaceMode = provisioned.mode
+      workspacePath = provisioned.workspacePath
+      gitBranch = provisioned.gitBranch
+      provisionedFresh = provisioned.mode !== 'inherit'
+    }
+
+    const sourcePosts = state.posts
+      .filter(p => p.author === targetName || p.mentions.includes(targetName))
+      .slice(-15)
+
+    const handoverNote = [
+      target.lastError || target.lastStopReason
+        ? `Previous failure/stop reason: ${target.lastStopReason ?? 'stopped'}${target.lastError ? ` — ${target.lastError}` : ''}.`
+        : undefined,
+      canTransferWorkspace
+        ? `You inherited @${targetName}'s isolated ${workspaceMode} workspace at \`${workspacePath}\`${gitBranch ? ` (branch \`${gitBranch}\`)` : ''}. Inspect \`git status\` / \`git diff\` first to continue from its in-progress work.`
+        : undefined,
+    ].filter((line): line is string => Boolean(line)).join(' ')
+
+    // Public brief post for the replacement worker.
+    const post = this.appendBoardPost(root, {
+      author: isUser ? 'user' : callerName,
+      authorRole: isUser ? 'user' : (callerName === COORDINATOR_NAME ? 'coordinator' : 'worker'),
+      content: `@${newName} (replacing @${targetName}) ${assignmentText}`,
+      mentions: [newName],
+      kind: 'brief',
+    })
+
+    const initialPrompt = this.buildWorkerInitialPrompt({
+      workerName: newName,
+      spawnedBy: callerName,
+      title: this.stateOf(root.session).title,
+      workspaceMode,
+      workspacePath,
+      gitBranch,
+      assignment: assignmentText,
+      boardSeq: post.seq,
+      recentPosts: this.stateOf(root.session).posts.slice(-12),
+      coldForkContext: {
+        sourceName: targetName,
+        sourceState: target.phase === 'failed' ? 'failed' : 'stopped',
+        ...(target.brief ? { sourceBrief: target.brief } : {}),
+        ...(handoverNote ? { handoverNote } : {}),
+        sourcePosts,
+      },
+    })
+
+    const backend = params.provider?.trim() || this.defaultSpawnProvider
+    let activation: DshSubagentActivation
+    try {
+      activation = await this.ctx.subagents.startActivation({
+        provider: backend,
+        label: `swarm:${newName}`,
+        name: newName,
+        cwd: workspacePath,
+        prompt: [{ type: 'text', text: initialPrompt }],
+        parent: caller,
+        signal,
+        delivery: 'caller',
+        ...(resolvedModel ? {
+          agentOptions: {
+            provider: resolvedModel.provider,
+            model: resolvedModel.model,
+            ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
+          },
+        } : {}),
+        maxDepth: 4,
+      })
+    } catch (error) {
+      if (provisionedFresh) {
+        await cleanupWorkerWorkspace({
+          mode: workspaceMode,
+          workspacePath,
+          baseCwd,
+        }).catch(() => undefined)
+      }
+      this.recordMemberFailed(
+        root,
+        targetName,
+        'replace_failed',
+        `Replacement @${newName} failed to start: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      throw error
+    }
+
+    this.activations.set(activation.childId, activation)
+    this.watchActivation(root, newName, activation)
+
+    // 3. Clean up old workspace only if NOT transferred (and caller explicitly opted out of preserving).
+    if (!canTransferWorkspace && target.workspaceMode !== 'inherit' && !target.workspaceTransferred) {
+      await cleanupWorkerWorkspace({
+        mode: target.workspaceMode,
+        workspacePath: target.workspacePath,
+        baseCwd: this.cwdOf(root),
+      }).catch(() => undefined)
+    }
+
+    const replacementRecord: SwarmMemberRecord = {
+      name: newName,
+      sessionId: activation.childId,
+      role: 'worker',
+      spawnedBy: callerName,
+      backend,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      workspaceMode,
+      workspacePath,
+      ...(gitBranch ? { gitBranch } : {}),
+      brief: assignmentText,
+      forkedFrom: targetName,
+      killed: false,
+      createdAt: Date.now(),
+      lastReadSeq: post.seq,
+      lastNudgedSeq: 0,
+      wakeMode: 'working',
+      phase: 'running',
+    }
+
+    // 4. Atomically retire the old worker tombstone and insert the replacement record.
+    this.updateState(root, current => {
+      const retiredMembers = patchMember(current.members, targetName, member => ({
+        ...member,
+        killed: true,
+        killedAt: Date.now(),
+        phase: 'killed',
+        wakeMode: 'working',
+        replacedBy: newName,
+        ...(canTransferWorkspace ? { workspaceTransferred: true } : {}),
+      }))
+      return {
+        ...current,
+        active: true,
+        members: upsertMember(retiredMembers, replacementRecord),
+      }
+    })
+
+    this.appendBoardPost(root, {
+      author: 'system',
+      authorRole: 'system',
+      content: `Worker @${targetName} was retired and replaced by @${newName}`
+        + (canTransferWorkspace ? ' (inherited isolated workspace, 0 net slots).' : ' (0 net slots).'),
+      mentions: [],
+      kind: 'kill',
+    })
+
+    const view = await this.getView(root)
+    const replacement = view.members.find(m => m.name === newName)!
+    return {
+      replaced: targetName,
+      replacement,
+      transferredWorkspace: canTransferWorkspace,
+      view,
+    }
+  }
+
+  /**
+   * Permanently kill one or more workers (exact name, shard group prefix `<name>-1..k`,
+   * batch `names[]`, or state `filter: "done" | "failed" | "stopped"`) to free worker slots.
+   * Protects isolated `share`/`branch` workspaces with unlanded changes unless `force: true`.
+   * Killing a worker does NOT kill helpers it added.
+   */
+  async killWorker(
+    caller: DshAgent,
+    nameOrOptions: string | SwarmKillOptions,
+    isUserArg = false,
+  ): Promise<SwarmKillResult> {
+    const options: SwarmKillOptions = typeof nameOrOptions === 'string'
+      ? { name: nameOrOptions, isUser: isUserArg }
+      : nameOrOptions
+    const isUser = options.isUser === true
+    const force = options.force === true
+
+    const root = this.rootOf(caller)
+    const state = this.stateOf(root.session)
+    const callerName = isUser ? COORDINATOR_NAME : this.rosterNameOf(caller)
+    const isBatch = Boolean(options.filter) || (options.names !== undefined && options.names.length > 0)
+
+    const requestedNames: string[] = []
+    if (options.name?.trim()) requestedNames.push(options.name.trim())
+    if (options.names) {
+      for (const n of options.names) {
+        if (n.trim()) requestedNames.push(n.trim())
+      }
+    }
+
+    if (requestedNames.length === 0 && !options.filter) {
+      throw new Error('Specify `name`, `names`, or `filter` ("done" | "failed" | "stopped") for action="kill".')
+    }
+
+    const targets: SwarmMemberRecord[] = []
+    const seenTargets = new Set<string>()
+    const skipped: Array<{ readonly name: string; readonly reason: string }> = []
+    const liveWorkerRecords = state.members.filter(m => !m.killed && m.role === 'worker')
+    const liveWorkerNames = liveWorkerRecords.map(m => m.name)
+
+    const addTarget = (member: SwarmMemberRecord) => {
+      if (seenTargets.has(member.name)) return
+      seenTargets.add(member.name)
+      targets.push(member)
+    }
+
+    for (const rawName of requestedNames) {
+      if (rawName === COORDINATOR_NAME) {
+        if (!isBatch && requestedNames.length === 1) {
+          throw new Error('Cannot kill the coordinator.')
+        }
+        skipped.push({ name: COORDINATOR_NAME, reason: 'Coordinator cannot be killed.' })
+        continue
+      }
+
+      const exact = state.members.find(m => m.name === rawName)
+      if (exact) {
+        if (exact.killed) {
+          if (!isBatch && requestedNames.length === 1 && !options.filter) {
+            return {
+              killed: rawName,
+              killedNames: [],
+              skipped: [],
+              cleanedWorkspace: false,
+              view: await this.getView(root),
+            }
+          }
+          skipped.push({ name: rawName, reason: 'Already killed.' })
+          continue
+        }
+        addTarget(exact)
+      } else {
+        const groupNames = resolveGroupTargets(rawName, liveWorkerNames)
+        if (groupNames.length === 0) {
+          if (!isBatch && requestedNames.length === 1 && !options.filter) {
+            throw new Error(`No swarm worker named "${rawName}".`)
+          }
+          skipped.push({ name: rawName, reason: 'No matching live worker.' })
+          continue
+        }
+        for (const groupName of groupNames) {
+          const member = state.members.find(m => m.name === groupName && !m.killed)
+          if (member) addTarget(member)
+        }
+      }
+    }
+
+    if (options.filter) {
+      for (const worker of liveWorkerRecords) {
+        if (!isUser && callerName !== COORDINATOR_NAME && worker.spawnedBy !== callerName) {
+          continue
+        }
+        const liveState = this.computeMemberState(worker)
+        if (options.filter === 'done') {
+          if (worker.doneSeq !== undefined && liveState !== 'working') addTarget(worker)
+        } else if (options.filter === 'failed') {
+          if (worker.phase === 'failed' && liveState !== 'working') addTarget(worker)
+        } else if (options.filter === 'stopped') {
+          if (liveState === 'stopped') addTarget(worker)
+        }
+      }
+    }
+
+    // Permission check for explicitly named targets.
+    const permittedTargets: SwarmMemberRecord[] = []
     for (const target of targets) {
       if (!isUser && callerName !== COORDINATOR_NAME && target.spawnedBy !== callerName) {
-        throw new Error(`Permission denied: @${callerName} may only kill helpers it added (cannot kill @${target.name}).`)
+        if (!isBatch && targets.length === 1) {
+          throw new Error(`Permission denied: @${callerName} may only kill helpers it added (cannot kill @${target.name}).`)
+        }
+        skipped.push({ name: target.name, reason: `Permission denied: not added by @${callerName}.` })
+        continue
       }
+      permittedTargets.push(target)
     }
 
     const authority = isUser
@@ -974,8 +1530,31 @@ export class SwarmService {
     const killedNames: string[] = []
     let hadIsolatedWorkspace = false
     let allWorkspacesCleaned = true
+    const singleExplicitTarget = !isBatch && !options.filter && permittedTargets.length === 1
 
-    for (const target of targets) {
+    for (const target of permittedTargets) {
+      // Safe-kill guard: protect isolated workspaces with uncommitted or unmerged changes unless `force: true`.
+      if (!force && target.workspaceMode !== 'inherit' && !target.workspaceTransferred) {
+        const safety = await inspectWorkspaceSafety({
+          mode: target.workspaceMode,
+          workspacePath: target.workspacePath,
+          ...(target.gitBranch ? { gitBranch: target.gitBranch } : {}),
+          baseCwd: this.cwdOf(root),
+        })
+        if (!safety.safe) {
+          const reason = `Isolated workspace "${target.workspacePath}" has unlanded work (${safety.reason}).`
+          if (singleExplicitTarget) {
+            throw new Error(
+              `Refusing to kill @${target.name}: ${reason} `
+              + `Land/merge first, use \`swarm({ action: "replace", name: "${target.name}" })\` to hand off the workspace, `
+              + `or re-run \`kill\` with \`force: true\` to discard it.`,
+            )
+          }
+          skipped.push({ name: target.name, reason: `${reason} Land/merge first, use \`replace\`, or pass \`force: true\`.` })
+          continue
+        }
+      }
+
       // 1. Cancel any active `swarm_wait` waiters for this worker.
       this.rejectWaitersForMember(root.id, target.name, `Worker @${target.name} was killed while waiting.`)
 
@@ -992,10 +1571,11 @@ export class SwarmService {
       }
       this.deliveredDirectSeqs.delete(target.sessionId)
       this.postedInCurrentTurn.delete(target.sessionId)
+      this.reportedFailureForTurn.delete(target.sessionId)
 
-      // 3. Clean up isolated workspace (`share` worktree or `branch` clone); never touch `inherit`.
+      // 3. Clean up isolated workspace (`share` worktree or `branch` clone); never touch `inherit` or transferred workspaces.
       let cleanedThis = false
-      if (target.workspaceMode !== 'inherit') {
+      if (target.workspaceMode !== 'inherit' && !target.workspaceTransferred) {
         hadIsolatedWorkspace = true
         cleanedThis = await cleanupWorkerWorkspace({
           mode: target.workspaceMode,
@@ -1012,6 +1592,7 @@ export class SwarmService {
           ...member,
           killed: true,
           killedAt: Date.now(),
+          phase: 'killed',
           wakeMode: 'working',
         })),
       }))
@@ -1019,7 +1600,7 @@ export class SwarmService {
         author: 'system',
         authorRole: 'system',
         content: `Worker @${target.name} was permanently killed by @${isUser ? 'user' : callerName}`
-          + (target.workspaceMode !== 'inherit'
+          + (target.workspaceMode !== 'inherit' && !target.workspaceTransferred
             ? (cleanedThis ? ' (isolated workspace removed).' : ' (warning: isolated workspace could not be fully removed).')
             : '.'),
         mentions: [],
@@ -1028,11 +1609,11 @@ export class SwarmService {
       killedNames.push(target.name)
     }
 
-
     const cleanedWorkspace = hadIsolatedWorkspace && allWorkspacesCleaned
     return {
       killed: killedNames.join(', '),
       killedNames,
+      skipped,
       cleanedWorkspace,
       view: await this.getView(root),
     }
@@ -1089,6 +1670,11 @@ export class SwarmService {
     const selfReadSeq = selfRecord?.lastReadSeq ?? 0
     const selfUnread = state.posts.filter(p => p.seq > selfReadSeq).length
 
+    const liveWorkers = activeMembers.filter(m => m.role === 'worker')
+    const doneWorkers = liveWorkers.filter(m => m.doneSeq !== undefined && this.computeMemberState(m) !== 'working')
+    const failedWorkers = liveWorkers.filter(m => m.phase === 'failed')
+    const stoppedWorkers = liveWorkers.filter(m => this.computeMemberState(m) === 'stopped' && m.phase !== 'failed')
+
     const rosterLines = activeMembers.map(m => {
       const liveState = this.computeMemberState(m)
       const modelStr = m.model ? `${m.model.provider}/${m.model.model}` : 'default'
@@ -1097,10 +1683,27 @@ export class SwarmService {
       const parkHint = m.waitSince !== undefined && m.wakeMode && m.wakeMode !== 'working'
         ? `, parked=${m.wakeMode}@#${m.waitSince}`
         : ''
-      return `- @${m.name} (${m.role}, ${liveState}, model=${modelStr}, workspace=${wsInfo}, unread=${unreadCount}${parkHint})`
+      const healthParts: string[] = []
+      if (m.phase === 'failed') {
+        healthParts.push(`FAILED${m.lastStopReason ? `:${m.lastStopReason}` : ''}${m.lastError ? ` (${m.lastError.slice(0, 80)})` : ''}`)
+      }
+      if (m.doneSeq !== undefined && liveState !== 'working') {
+        healthParts.push(`done@#${m.doneSeq}`)
+      }
+      const healthHint = healthParts.length > 0 ? `, ${healthParts.join(', ')}` : ''
+      return `- @${m.name} (${m.role}, ${liveState}, model=${modelStr}, workspace=${wsInfo}, unread=${unreadCount}${parkHint}${healthHint})`
     })
 
     const recentBoard = state.posts.slice(-8).map(p => `[#${p.seq}] @${p.author}: ${p.content.slice(0, 280)}`)
+
+    const capacityParts: string[] = [`${liveWorkers.length}/${state.maxLiveWorkers} live workers`]
+    if (doneWorkers.length > 0) capacityParts.push(`${doneWorkers.length} done`)
+    if (failedWorkers.length > 0) capacityParts.push(`${failedWorkers.length} failed`)
+    if (stoppedWorkers.length > 0) capacityParts.push(`${stoppedWorkers.length} stopped`)
+    const capacityLine = `Capacity: ${capacityParts.join(', ')}.`
+      + (liveWorkers.length >= Math.ceil(state.maxLiveWorkers * 0.7) && (doneWorkers.length > 0 || failedWorkers.length > 0)
+        ? ' Slots are running high — reclaim finished/unneeded workers with `swarm({ action: "kill", filter: "done" | "failed" })` or use `replace` (0 net slots).'
+        : '')
 
     const isCoordinator = selfName === COORDINATOR_NAME
     const rolePlaybook = isCoordinator
@@ -1110,20 +1713,24 @@ export class SwarmService {
           '- **Shape the swarm**: split into non-colliding pieces (never two authors in the same file), stay lean, name workers for their job (`parser`, `verifier`, `docs` — never `agent-1`), and aim for ~1 verifier (`workspace: "inherit"`, reports bugs to the author without editing) per 2–4 authors (`workspace: "share"`).',
           '- **Briefs are public and complete**: a fresh worker has not seen this conversation unless `fork` is used. State what it owns, what it must not touch, and what done looks like; instruct workers to begin their final completion post with `[done]` after the `@mention` (e.g. `@coordinator [done] <summary>`).',
           '- **Workspaces & landing**: `workspace: "share"` creates a git worktree starting from `HEAD` (uncommitted changes in the parent working tree are not copied); `"branch"` creates an isolated clone. Have authors commit their changes and always land/merge before `kill` (push to a remote only if the user asks).',
-          '- **Model & lifecycle discipline**: leave `model` unset on `add` to use your own model unless the user asks for another. Use `swarm({ action: "model", name, model, reason })` to switch a waiting worker rather than `kill` + `add`; never use `kill` as a pause (`waiting` costs nothing). Killing a worker does NOT kill helpers it added; live worker cap is ' + state.maxLiveWorkers + ' and killed names cannot be reused.',
+          '- **Recovery & slot management (cap ' + state.maxLiveWorkers + ')**:',
+          '  - Keep `waiting` workers alive if you will hand them follow-up work (`waiting` costs nothing; use `swarm({ action: "model", name, model, reason })` to switch models while keeping history).',
+          '  - When a worker is `stopped` or `FAILED`, try `swarm({ action: "resume", name })` first (0 extra slots). If in-place resume fails or the model/session is broken, use `swarm({ action: "replace", name, model? })` to hand off its task and isolated workspace to a fresh worker at **0 net slots** (works even at full capacity).',
+          '  - Once a worker has reported `[done]` and its work is landed/merged (or a failed worker is no longer needed), proactively free its slot with `swarm({ action: "kill", name })`, batch `names: [...]`, or `filter: "done" | "failed"`. `kill` protects dirty/unmerged worktrees unless `force: true`; killing a worker does NOT kill helpers it added, and killed names cannot be reused.',
           '- **Loop & wrap-up**: check `swarm({ action: "status" })`, hand work to `waiting` workers by `@name`, block with `swarm_wait({ since })`, then `swarm_read({ since })` and judge. If every worker is `waiting` and the goal is not done, the swarm is waiting on you. Before reporting the finished job to the user, post one line `[done] <summary>` (with no `@`) on the board.',
         ]
       : [
           '### Worker Playbook',
           '- **Stay in your lane**: own only what your brief assigned and do not touch files owned by other workers. If you are a verifier, report findings directly to the author by `@name` instead of editing their files.',
           '- **Peer-to-peer handoffs & `[done]`**: `@<name>` is a wakeup doorbell, never a CC. On peer handoffs (`author <-> verifier`), `@mention` only the peer(s) who act next; tag `@' + (selfRecord?.spawnedBy ?? COORDINATOR_NAME) + '` when your final deliverable is ready, on a blocker/decision, or when no next peer exists. Begin your final completion post with `[done]` after the `@mention` (e.g. `@' + (selfRecord?.spawnedBy ?? COORDINATOR_NAME) + ' [done] <summary>`).',
-          '- **Workspace & helpers**: if you are in a `share`/`branch` workspace, commit your changes there before reporting done (push to a remote only if asked). You may spawn helpers with `swarm({ action: "add", ... })` and manage (`model`/`kill`) only helpers you added; leave other members to `@coordinator`.',
+          '- **Workspace & helpers**: if you are in a `share`/`branch` workspace, commit your changes there before reporting done (push to a remote only if asked). You may spawn helpers with `swarm({ action: "add", ... })` and manage (`model`/`resume`/`replace`/`kill`) only helpers you added; leave other members to `@coordinator`.',
         ]
 
     const lines = [
       `## Active Swarm: "${state.title}"`,
       `Your roster name is \`@${selfName}\` (role: ${isCoordinator ? 'coordinator' : 'worker'}).`,
       `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
+      capacityLine,
       ...(selfRecord?.spawnedBy ? [`You were spawned by \`@${selfRecord.spawnedBy}\`. Report back to \`@${selfRecord.spawnedBy}\` on the board when done.`] : []),
       ...(selfRecord?.workspaceMode && selfRecord.workspaceMode !== 'inherit'
         ? [`Your isolated workspace (${selfRecord.workspaceMode}) is at \`${selfRecord.workspacePath}\` on branch \`${selfRecord.gitBranch ?? 'HEAD'}\`.`]
@@ -1140,7 +1747,7 @@ export class SwarmService {
       '- Refer to earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or summarize another member\'s report into a new post.',
       '- Use `swarm_read({ since, limit, seqs })` to read full append-only board history from any `#seq` (`since: 0` reads from the beginning).',
       '- Use `swarm_wait({ since, mentions_only })` to block for the next relevant post instead of polling `swarm({ action: "status" })` in a loop (pass the highest `#seq` you have actually seen, not the board head).',
-      '- Use `swarm` with `action: "status" | "models" | "add" | "model" | "kill" | "title"` for lifecycle management (`kill` also accepts a group prefix like `coder`).',
+      '- Use `swarm` with `action: "status" | "models" | "add" | "model" | "resume" | "replace" | "kill" | "title"` for lifecycle management (`kill` accepts a name, group prefix, `names[]`, or `filter: "done" | "failed" | "stopped"`).',
     ]
 
     if (recentBoard.length > 0) {
@@ -1193,6 +1800,13 @@ export class SwarmService {
         ...(member.lastNudgedSeq !== undefined ? { lastNudgedSeq: member.lastNudgedSeq } : {}),
         ...(member.waitSince !== undefined ? { waitSince: member.waitSince } : {}),
         ...(member.wakeMode ? { wakeMode: member.wakeMode } : {}),
+        ...(member.phase ? { phase: member.phase } : {}),
+        ...(member.lastStopReason ? { lastStopReason: member.lastStopReason } : {}),
+        ...(member.lastError ? { lastError: member.lastError } : {}),
+        ...(member.failureCount !== undefined && member.failureCount > 0 ? { failureCount: member.failureCount } : {}),
+        ...(member.doneSeq !== undefined ? { doneSeq: member.doneSeq } : {}),
+        ...(member.replacedBy ? { replacedBy: member.replacedBy } : {}),
+        ...(member.workspaceTransferred ? { workspaceTransferred: true } : {}),
         state: this.computeMemberState(member),
         modelLabel,
         unread,
@@ -1229,7 +1843,7 @@ export class SwarmService {
     stallWarning: string | undefined,
   ): string {
     const memberSig = members
-      .map(m => `${m.name}:${m.state}:${m.modelLabel}:${m.lastReadSeq ?? 0}:${m.waitSince ?? ''}:${m.wakeMode ?? ''}`)
+      .map(m => `${m.name}:${m.state}:${m.phase ?? ''}:${m.doneSeq ?? ''}:${m.failureCount ?? 0}:${m.lastError ?? ''}:${m.modelLabel}:${m.lastReadSeq ?? 0}:${m.waitSince ?? ''}:${m.wakeMode ?? ''}`)
       .join('|')
     const raw = `${state.active ? 1 : 0}|${state.title}|${state.maxLiveWorkers}|${head}|${state.posts.length}|${stallWarning ?? ''}|${memberSig}`
     return createHash('sha256').update(raw).digest('hex').slice(0, 32)
@@ -1245,6 +1859,12 @@ export class SwarmService {
     const liveWorkers = liveMembers.filter(m => m.role === 'worker')
     if (liveWorkers.length === 0) return undefined
     if (liveMembers.some(m => m.state === 'working')) return undefined
+
+    const failedWorkers = liveWorkers.filter(m => m.phase === 'failed')
+    if (failedWorkers.length > 0) {
+      const names = failedWorkers.map(m => `@${m.name}`).join(', ')
+      return `Action needed: ${names} stopped abnormally; use resume, replace (0 net slots), or kill to recover.`
+    }
 
     const lastNonSystem = [...state.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
     if (!lastNonSystem) return undefined
@@ -1279,7 +1899,12 @@ export class SwarmService {
     activeMemberNames: readonly string[],
   ): boolean {
     if (post.author === memberName) return false
-    if (post.kind === 'system' || post.kind === 'kill' || post.kind === 'model-switch') return false
+    if (post.kind === 'kill' || post.kind === 'model-switch') return false
+    if (post.kind === 'system') {
+      // Allow explicit system failure alerts mentioning a member (e.g. @coordinator) to wake `swarm_wait`.
+      return post.mentions.length > 0
+        && resolveDispatchTargets(post.mentions, post.author, activeMemberNames).includes(memberName)
+    }
     if (!mentionsOnly) return true
     return resolveDispatchTargets(post.mentions, post.author, activeMemberNames).includes(memberName)
   }
@@ -1491,8 +2116,9 @@ export class SwarmService {
     readonly recentPosts: readonly SwarmBoardPost[]
     readonly coldForkContext?: {
       readonly sourceName: string
-      readonly sourceState: 'killed' | 'stopped'
+      readonly sourceState: 'killed' | 'stopped' | 'failed'
       readonly sourceBrief?: string
+      readonly handoverNote?: string
       readonly sourcePosts: readonly SwarmBoardPost[]
     }
   }): string {
@@ -1521,6 +2147,9 @@ export class SwarmService {
         `### Handover Context (Forked from \`@${cf.sourceName}\`, currently ${cf.sourceState})`,
         `\`@${cf.sourceName}\` is no longer loaded in memory, so its prior work is handed over from the shared board record below (use \`swarm_read({ since: 0 })\` if you need earlier posts).`,
       )
+      if (cf.handoverNote) {
+        lines.push(`Handover note: ${cf.handoverNote}`)
+      }
       if (cf.sourceBrief) {
         lines.push(`Previous brief: ${cf.sourceBrief.slice(0, 600)}`)
       }
@@ -1540,20 +2169,193 @@ export class SwarmService {
     return lines.join('\n')
   }
 
-  private watchActivation(activation: DshSubagentActivation): void {
-    void activation.result.then(() => {
-      // Keep activation registered until killed or disposed; nothing extra needed here.
-    }, () => {
-      // Swallow unhandled rejection from caller-delivered activation.
+  private watchActivation(root: DshAgent, workerName: string, activation: DshSubagentActivation): void {
+    void activation.result.then((res) => {
+      if (this.activations.get(activation.childId) === activation) {
+        this.activations.delete(activation.childId)
+      }
+      if (isAbnormalStopReason(res?.stopReason)) {
+        void this.handleWorkerFailure(
+          root,
+          workerName,
+          res.stopReason,
+          `Worker stopped abnormally (${res.stopReason}).`,
+        ).catch(() => undefined)
+      }
+    }, (err) => {
+      if (this.activations.get(activation.childId) === activation) {
+        this.activations.delete(activation.childId)
+      }
+      const message = err instanceof Error ? err.message : String(err)
+      void this.handleWorkerFailure(root, workerName, 'error', message).catch(() => undefined)
     })
+  }
+
+  private markMemberRunning(sessionId: string): void {
+    for (const agent of this.ctx.agents.list()) {
+      const state = this.stateOf(agent.session)
+      if (!state.active) continue
+      const member = state.members.find(m => m.sessionId === sessionId && !m.killed)
+      if (!member) continue
+      if (member.phase !== 'running') {
+        this.updateState(agent, current => ({
+          ...current,
+          members: patchMember(current.members, member.name, m => ({ ...m, phase: 'running' })),
+        }))
+      }
+      return
+    }
+  }
+
+  private recordMemberDone(root: DshAgent, name: string, seq: number): void {
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, m => ({ ...m, doneSeq: seq })),
+    }))
+  }
+
+  private clearMemberDone(root: DshAgent, name: string): void {
+    const state = this.stateOf(root.session)
+    const target = state.members.find(m => m.name === name)
+    if (!target || target.doneSeq === undefined) return
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, ({ doneSeq: _doneSeq, ...rest }) => rest),
+    }))
+  }
+
+  private recordMemberFailed(root: DshAgent, name: string, stopReason: string, errorMessage: string): void {
+    const clipped = errorMessage.trim().slice(0, 400) || `Stopped abnormally (${stopReason})`
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, m => ({
+        ...m,
+        phase: 'failed' as SwarmMemberPhase,
+        lastStopReason: stopReason,
+        lastError: clipped,
+        failureCount: (m.failureCount ?? 0) + 1,
+        wakeMode: 'mentions',
+      })),
+    }))
+  }
+
+  private recordMemberHealthyRunning(root: DshAgent, name: string): void {
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, ({ lastError: _err, waitSince: _ws, doneSeq: _ds, ...rest }) => ({
+        ...rest,
+        phase: 'running' as SwarmMemberPhase,
+        failureCount: 0,
+        wakeMode: 'working',
+      })),
+    }))
+  }
+
+  private recordMemberIdle(root: DshAgent, name: string, stopReason: string): void {
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, ({ lastError: _err, ...rest }) => ({
+        ...rest,
+        phase: 'idle' as SwarmMemberPhase,
+        lastStopReason: stopReason,
+        failureCount: 0,
+      })),
+    }))
+  }
+
+  /**
+   * Record an abnormal worker exit/crash, post a visible alert onto the board,
+   * and wake its owner (`spawnedBy` or `@coordinator`) so the swarm never stalls silently.
+   */
+  private async handleWorkerFailure(
+    root: DshAgent,
+    workerName: string,
+    stopReason: string,
+    errorMessage: string,
+  ): Promise<void> {
+    const state = this.stateOf(root.session)
+    if (!state.active) return
+    const member = state.members.find(m => m.name === workerName && !m.killed)
+    if (!member) return
+    if (this.reportedFailureForTurn.has(member.sessionId)) {
+      const clipped = errorMessage.trim().slice(0, 400)
+      const existingGeneric = !member.lastError
+        || member.lastError.startsWith('Worker ended with stopReason=')
+        || member.lastError.startsWith('Worker stopped abnormally')
+      const incomingSpecific = clipped !== ''
+        && !clipped.startsWith('Worker ended with stopReason=')
+        && !clipped.startsWith('Worker stopped abnormally')
+      if (existingGeneric && incomingSpecific) {
+        this.updateState(root, current => ({
+          ...current,
+          members: patchMember(current.members, workerName, m => ({ ...m, lastError: clipped })),
+        }))
+      }
+      return
+    }
+    this.reportedFailureForTurn.add(member.sessionId)
+
+    this.recordMemberFailed(root, workerName, stopReason, errorMessage)
+
+    const ownerName = member.spawnedBy ?? COORDINATOR_NAME
+    const owner = state.members.find(m => m.name === ownerName && !m.killed)
+    const mentions = owner ? [owner.name] : []
+    const clipped = errorMessage.trim().slice(0, 300)
+    const alertContent =
+      `@${owner?.name ?? COORDINATOR_NAME} Worker @${workerName} stopped abnormally (${stopReason}): ${clipped}. `
+      + `Use \`swarm({ action: "resume", name: "${workerName}" })\` to retry in place, `
+      + `\`swarm({ action: "replace", name: "${workerName}" })\` to hand off to a fresh worker (0 net slots), `
+      + `or \`swarm({ action: "kill", name: "${workerName}" })\` to free the slot.`
+
+    const post = this.appendBoardPost(root, {
+      author: 'system',
+      authorRole: 'system',
+      content: alertContent,
+      mentions,
+      kind: 'system',
+    })
+
+    const wokenByWait = this.notifyWaiters(root, post)
+    if (owner && owner.name !== workerName && !wokenByWait.has(owner.name)) {
+      const alertText = `[Swarm Alert #${post.seq}] ${alertContent}`
+      const workerAgent = this.ctx.agents.get(member.sessionId)
+      try {
+        if (workerAgent) {
+          await this.ctx.subagents.sendMessage(
+            workerAgent,
+            owner.sessionId,
+            [{ type: 'text', text: alertText }],
+            { signal: new AbortController().signal },
+          )
+        } else if (owner.role === 'coordinator' && typeof root.steer === 'function') {
+          root.steer({
+            id: `swarm-alert-${post.id}`,
+            role: 'user',
+            content: [{ type: 'text', text: alertText }],
+            source: { kind: 'user' },
+          })
+        } else {
+          await this.ctx.subagents.sendMessage(
+            root,
+            owner.sessionId,
+            [{ type: 'text', text: alertText }],
+            { signal: new AbortController().signal },
+          )
+        }
+      } catch {
+        // Best-effort delivery to owner.
+      }
+    }
   }
 
   /**
    * Auto-mirror a swarm worker's final assistant output onto the shared board
    * if the worker ended its turn without explicitly calling `swarm_post`,
-   * then run lightweight park-guard compensation for any unread `@mentions`.
+   * surface abnormal stopReasons as visible failures, and run lightweight
+   * park-guard compensation for healthy turns that ended with unread `@mentions`.
    */
   private async handleSubagentEnd(info: DshSubagentRunEndInfo): Promise<void> {
+    this.activations.delete(info.id)
     const didPostExplicitly = this.postedInCurrentTurn.has(info.id)
     if (didPostExplicitly) {
       this.postedInCurrentTurn.delete(info.id)
@@ -1571,6 +2373,16 @@ export class SwarmService {
       if (!state.active) continue
       const member = state.members.find(m => m.sessionId === info.id && !m.killed)
       if (!member) continue
+
+      if (isAbnormalStopReason(info.stopReason)) {
+        const errDetail = text
+          ? `${info.stopReason}: ${text.slice(0, 220)}`
+          : `Worker ended with stopReason="${info.stopReason}" without reporting on the board`
+        await this.handleWorkerFailure(agent, member.name, info.stopReason, errDetail)
+        return
+      }
+
+      this.recordMemberIdle(agent, member.name, info.stopReason || 'completed')
 
       let didRespond = didPostExplicitly
 
@@ -1591,6 +2403,10 @@ export class SwarmService {
           kind: 'message',
         })
         didRespond = true
+
+        if (isDonePost(content)) {
+          this.recordMemberDone(agent, member.name, post.seq)
+        }
 
         // Wake any members currently blocked in `swarm_wait`.
         const wokenByWait = this.notifyWaiters(agent, post)

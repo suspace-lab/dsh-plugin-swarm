@@ -38,6 +38,13 @@ const memberRecordSchema = z.object({
   lastNudgedSeq: z.number().int().nonnegative().optional(),
   waitSince: z.number().int().nonnegative().optional(),
   wakeMode: z.enum(['mentions', 'anything', 'working']).optional(),
+  phase: z.enum(['starting', 'running', 'idle', 'failed', 'killed']).optional(),
+  lastStopReason: z.string().optional(),
+  lastError: z.string().optional(),
+  failureCount: z.number().int().nonnegative().optional(),
+  doneSeq: z.number().int().positive().optional(),
+  replacedBy: z.string().min(1).optional(),
+  workspaceTransferred: z.boolean().optional(),
 })
 
 const boardPostSchema = z.object({

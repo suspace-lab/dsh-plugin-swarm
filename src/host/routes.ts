@@ -170,11 +170,45 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
               }, signal, true)
               return jsonResponse({ ok: true, data: view })
             }
-            case 'kill': {
+            case 'resume': {
               if (typeof payload.name !== 'string') {
                 return jsonResponse({ ok: false, error: 'Missing `name`.' }, 400)
               }
-              const { view } = await swarm.killWorker(root, payload.name, true)
+              const { view } = await swarm.resumeWorker(root, {
+                name: payload.name,
+                ...(typeof payload.message === 'string' ? { message: payload.message } : {}),
+                ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
+              }, signal, true)
+              return jsonResponse({ ok: true, data: view })
+            }
+            case 'replace': {
+              if (typeof payload.name !== 'string') {
+                return jsonResponse({ ok: false, error: 'Missing `name`.' }, 400)
+              }
+              const { view } = await swarm.replaceWorker(root, {
+                name: payload.name,
+                ...(typeof payload.newName === 'string' ? { newName: payload.newName } : {}),
+                ...(typeof payload.brief === 'string' ? { brief: payload.brief } : {}),
+                ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
+                ...(typeof payload.preserveWorkspace === 'boolean' ? { preserveWorkspace: payload.preserveWorkspace } : {}),
+                ...(typeof payload.provider === 'string' ? { provider: payload.provider } : {}),
+              }, signal, true)
+              return jsonResponse({ ok: true, data: view })
+            }
+            case 'kill': {
+              const hasName = typeof payload.name === 'string' && payload.name.trim() !== ''
+              const hasNames = Array.isArray(payload.names) && payload.names.length > 0
+              const hasFilter = payload.filter === 'done' || payload.filter === 'failed' || payload.filter === 'stopped'
+              if (!hasName && !hasNames && !hasFilter) {
+                return jsonResponse({ ok: false, error: 'Missing `name`, `names`, or `filter`.' }, 400)
+              }
+              const { view } = await swarm.killWorker(root, {
+                ...(hasName ? { name: payload.name! } : {}),
+                ...(hasNames ? { names: payload.names! } : {}),
+                ...(hasFilter ? { filter: payload.filter! } : {}),
+                ...(typeof payload.force === 'boolean' ? { force: payload.force } : {}),
+                isUser: true,
+              })
               return jsonResponse({ ok: true, data: view })
             }
             case 'interrupt': {

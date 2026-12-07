@@ -41,9 +41,13 @@ export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): 
           if (!view.active) {
             return { kind: 'success', text: 'Swarm is not active in this session yet. Run `/swarm <goal>` to start one.' }
           }
-          const lines = view.members.map(m =>
-            `- @${m.name} (${m.role}) [${m.state}] model=${m.modelLabel} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} unread=${m.unread}`,
-          )
+          const lines = view.members.map(m => {
+            const flags: string[] = []
+            if (m.phase === 'failed') flags.push(`failed${m.lastError ? `: ${m.lastError.slice(0, 80)}` : ''}`)
+            if (m.doneSeq !== undefined && m.state !== 'working') flags.push(`done@#${m.doneSeq}`)
+            const flagStr = flags.length > 0 ? ` (${flags.join(', ')})` : ''
+            return `- @${m.name} (${m.role}) [${m.state}]${flagStr} model=${m.modelLabel} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} unread=${m.unread}`
+          })
           const stallLine = view.stallWarning ? `\nWarning: ${view.stallWarning}` : ''
           return {
             kind: 'success',
@@ -81,7 +85,7 @@ export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): 
           '1. **Do not do the technical work yourself**: delegate coding, investigations, builds/tests, and review fixes to workers. Your job is to split work, review results, decide next steps, and keep your own turns short so you stay responsive to the user.',
           '2. **Size & split cleanly**: divide into non-overlapping pieces (never two authors editing the same file), stay lean, name workers for their job (`parser`, `verifier`, `docs` — never `agent-1`), and pair every 2–4 authors with a read-only verifier (`workspace: "inherit"`) that reports issues rather than editing files itself.',
           '3. **Name & launch**: set a concise title with `swarm({ action: "title", title: "..." })`, then spawn workers with `swarm({ action: "add", name, brief, workspace: "share"|"inherit", ... })`. Every `brief` is public and self-contained (a fresh worker sees nothing of this conversation): state what it owns, must not touch, and what done looks like (instruct workers to begin final completion posts with `[done]` after `@mention`). Use `workspace: "share"` for parallel authors (starts from `HEAD`; uncommitted edits are not copied) and leave `model` unset unless the user asked for a specific model.',
-          '4. **Coordinate & finish**: use `swarm_post` with `@mentions` as a wakeup doorbell (not a CC — peer-to-peer handoffs tag only the next peer; tag `@coordinator` on deliverables/blockers), cite earlier posts by `#seq` instead of copy-pasting, use `swarm_read({ since })` and `swarm_wait({ since })` instead of polling, land/merge work before `kill`, and post `[done] <summary>` (no `@`) before reporting the finished job to the user.',
+          '4. **Coordinate & finish**: use `swarm_post` with `@mentions` as a wakeup doorbell (not a CC — peer-to-peer handoffs tag only the next peer; tag `@coordinator` on deliverables/blockers), cite earlier posts by `#seq` instead of copy-pasting, use `swarm_read({ since })` and `swarm_wait({ since })` instead of polling, recover `stopped`/`failed` workers with `resume` or `replace` (0 net slots, preserves workspace), land/merge finished `[done]` workers and proactively `kill` (or `kill` with `filter: "done" | "failed"`) to keep slots free, and post `[done] <summary>` (no `@`) before reporting the finished job to the user.',
           '',
           `User goal:\n${input}`,
         ].join('\n')

@@ -1,5 +1,12 @@
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import { apply } from '../src/host/index.ts'
+import type { SwarmService } from '../src/host/service.ts'
 import type {
   DshAgent,
   DshCommandRegistration,
@@ -10,7 +17,24 @@ import type {
   DshToolDefinition,
 } from '../src/shared/types.ts'
 
-function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) {
+const execFileAsync = promisify(execFile)
+
+async function initTempGitRepo(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-swarm-svc-repo-'))
+  await execFileAsync('git', ['init'], { cwd: dir })
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
+  await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: dir })
+  await writeFile(join(dir, 'README.md'), '# test\n', 'utf8')
+  await execFileAsync('git', ['add', '.'], { cwd: dir })
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir })
+  return dir
+}
+
+function createMockHost(options: {
+  supportSubagentSelectModel?: boolean
+  maxActiveSubagents?: number
+  cwd?: string
+} = {}) {
   const agents = new Map<string, DshAgent>()
   const tools = new Map<string, DshToolDefinition>()
   const commands = new Map<string, DshCommandRegistration>()
@@ -20,6 +44,12 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
   const interrupted: string[] = []
   const disposed: string[] = []
   const steered: Array<{ id: string; message: unknown }> = []
+  const failSendMessageTargets = new Set<string>()
+  const activationControls = new Map<string, {
+    resolve: (res: { stopReason: string }) => void
+    reject: (err: Error) => void
+  }>()
+  const provided = new Map<string, unknown>()
   let promptSectionFn: ((ctx: { agent?: DshAgent }) => string) | undefined
 
   // In-memory stand-in for `ctx.storageDomain` (records survive across `apply` calls).
@@ -39,7 +69,7 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
   // `ignorable` envelope marker make the stored session unreadable on restart.
   const sessionAppends: Array<{ sessionId: string; type: string; data: unknown }> = []
 
-  function makeSession(id: string, cwd = '/workspace'): DshSession {
+  function makeSession(id: string, cwd = options.cwd ?? '/workspace'): DshSession {
     return {
       id,
       header: { id, cwd },
@@ -79,6 +109,7 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
       flush: async () => undefined,
     },
     subagents: {
+      ...(options.maxActiveSubagents !== undefined ? { maxActiveSubagents: options.maxActiveSubagents } : {}),
       rootOf: () => root,
       namesOf: agent => ({ self: agent.id === root.id ? 'lead' : agent.id }),
       async startActivation(spec): Promise<DshSubagentActivation> {
@@ -87,11 +118,18 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
           ? { provider: spec.agentOptions.provider, model: spec.agentOptions.model }
           : { provider: 'deepseek', model: 'deepseek-chat' }
         makeAgent(childId, 'idle', initialModel)
+        let resolveResult!: (res: { stopReason: string }) => void
+        let rejectResult!: (err: Error) => void
+        const result = new Promise<{ stopReason: string }>((resolve, reject) => {
+          resolveResult = resolve
+          rejectResult = reject
+        })
+        activationControls.set(childId, { resolve: resolveResult, reject: rejectResult })
         return {
           childId,
           name: spec.name ?? childId,
           messageId: `msg-${childCounter}`,
-          result: new Promise(() => undefined),
+          result,
           async dispose() {
             disposed.push(childId)
             agents.delete(childId)
@@ -99,6 +137,9 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
         }
       },
       async sendMessage(sender, targetId, content: DshContentBlock[]) {
+        if (failSendMessageTargets.has(targetId)) {
+          throw new Error(`Session ${targetId} is dead and cannot be cold-resumed`)
+        }
         const text = content.map(b => b.text).join('\n')
         sentMessages.push({ sender: sender.id, targetId, text })
         return `delivered-${sentMessages.length}`
@@ -179,6 +220,9 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
       cb(ctx)
       return () => undefined
     },
+    provide(name, value) {
+      provided.set(name, value)
+    },
   }
 
   const emit = (event: string, ...args: any[]) => {
@@ -211,6 +255,9 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
     interrupted,
     disposed,
     steered,
+    failSendMessageTargets,
+    activationControls,
+    getService: () => provided.get('swarm') as SwarmService | undefined,
     emit,
     getPrompt: (agent: DshAgent) => promptSectionFn?.({ agent }) ?? '',
   }
@@ -649,5 +696,249 @@ describe('SwarmService end-to-end integration', () => {
     const scout2 = statusJson.members.find((m: any) => m.name === 'scout-2')
     expect(scout2).toBeDefined()
     expect(scout2.state).toBe('waiting')
+  })
+
+  it('surfaces worker crashes on the board, wakes swarm_wait, deduplicates alerts, and supports in-place resume', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { maxLiveWorkers: 3 })
+    const swarmTool = host.tools.get('swarm')!
+    const waitTool = host.tools.get('swarm_wait')!
+    const signal = new AbortController().signal
+
+    await swarmTool.execute({ action: 'add', name: 'builder', brief: 'Build package.' }, { agent: host.root, signal })
+    const builder = [...host.agents.values()].find(a => a.id.includes('builder'))!
+
+    // Coordinator blocks in swarm_wait after #1
+    const waitPromise = waitTool.execute({ since: 1, mentions_only: true }, { agent: host.root, signal })
+
+    // Simulate worker crashing (both activation rejection and abnormal subagent/end fire).
+    // Even when `subagent/end` fires synchronously before the Promise rejection microtask,
+    // alerts are deduplicated and `lastError` is enriched with the specific error message.
+    host.agents.delete(builder.id)
+    host.activationControls.get(builder.id)!.reject(new Error('Provider 429 rate limit exceeded'))
+    host.emit('subagent/end', {
+      runId: 'run-crash-1',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: builder.id,
+      local: true,
+      stopReason: 'error',
+      lastAssistantMessage: [],
+    })
+
+    // Coordinator's swarm_wait MUST wake up instead of deadlocking
+    const waitRes = JSON.parse(await waitPromise as string)
+    expect(waitRes.woken).toBe(true)
+    const crashAlerts = waitRes.messages.filter((m: any) => m.author === 'system' && m.content.includes('@builder'))
+    expect(crashAlerts).toHaveLength(1)
+
+    // Allow activation rejection microtask to enrich lastError without duplicating alerts
+    await new Promise(resolve => setTimeout(resolve, 10))
+
+    // Status exposes phase="failed", enriched lastError, reclaimable.failed, and stallWarning
+    const statusFailed = JSON.parse(await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string)
+    const allAlerts = statusFailed.recentPosts.filter((p: any) => p.author === 'system' && p.content.includes('@builder'))
+    expect(allAlerts).toHaveLength(1)
+    const builderRow = statusFailed.members.find((m: any) => m.name === 'builder')
+    expect(builderRow.state).toBe('stopped')
+    expect(builderRow.phase).toBe('failed')
+    expect(builderRow.lastError).toContain('Provider 429 rate limit exceeded')
+    expect(builderRow.failureCount).toBe(1)
+    expect(statusFailed.reclaimable.failed).toEqual(['builder'])
+    expect(statusFailed.stallWarning).toContain('@builder')
+
+    // In-place resume succeeds with 0 extra slots and clears lastError
+    const beforeResume = host.sentMessages.length
+    const resumeRes = await swarmTool.execute(
+      { action: 'resume', name: 'builder', message: 'Retry build now that quota reset.' },
+      { agent: host.root, signal },
+    ) as string
+    expect(resumeRes).toContain('Resumed @builder')
+    expect(resumeRes).toContain('1/3 live')
+    expect(host.sentMessages.slice(beforeResume).some(m => m.targetId === builder.id && m.text.includes('Retry build'))).toBe(true)
+
+    const statusResumed = JSON.parse(await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string)
+    const resumedRow = statusResumed.members.find((m: any) => m.name === 'builder')
+    expect(resumedRow.phase).toBe('running')
+    expect(resumedRow.lastError).toBeUndefined()
+
+    // If cold resume fails, resume surfaces actionable replace/kill guidance
+    host.failSendMessageTargets.add(builder.id)
+    await expect(
+      swarmTool.execute({ action: 'resume', name: 'builder' }, { agent: host.root, signal }),
+    ).rejects.toThrow(/action: "replace"/)
+  })
+
+  it('replaces a failed share-workspace worker at full capacity (0 net slots) while preserving uncommitted work', async () => {
+    const repo = await initTempGitRepo()
+    const wsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-svc-ws-'))
+    try {
+      const host = createMockHost({ cwd: repo })
+      await apply(host.ctx, { maxLiveWorkers: 2, enableWorkspaces: true })
+      const service = host.getService()!
+      service.workspaceRootDir = wsRoot
+
+      const swarmTool = host.tools.get('swarm')!
+      const signal = new AbortController().signal
+
+      // Fill both slots (2/2)
+      await swarmTool.execute(
+        { action: 'add', name: 'coder', brief: 'Implement auth.', workspace: 'share' },
+        { agent: host.root, signal },
+      )
+      await swarmTool.execute(
+        { action: 'add', name: 'verifier', brief: 'Review auth.', workspace: 'inherit' },
+        { agent: host.root, signal },
+      )
+
+      // Write uncommitted WIP code in coder's isolated worktree
+      const statusBefore = JSON.parse(await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string)
+      const coderRow = statusBefore.members.find((m: any) => m.name === 'coder')
+      const wipPath = join(coderRow.workspacePath, 'wip-auth.ts')
+      await writeFile(wipPath, 'export const auth = true\n', 'utf8')
+
+      // Simulate coder crashing and unloading from memory
+      const coderAgent = [...host.agents.values()].find(a => a.id.includes('coder'))!
+      host.agents.delete(coderAgent.id)
+      host.emit('subagent/end', {
+        runId: 'run-coder-crash',
+        provider: 'spawn',
+        parentSessionId: host.root.id,
+        id: coderAgent.id,
+        local: true,
+        stopReason: 'error',
+        lastAssistantMessage: [],
+      })
+      await new Promise(resolve => setTimeout(resolve, 15))
+
+      // Regular `add` is blocked at 2/2 and reports actionable hints
+      await expect(
+        swarmTool.execute({ action: 'add', name: 'coder-extra', brief: 'Extra.' }, { agent: host.root, signal }),
+      ).rejects.toThrow(/Failed: @coder/)
+
+      // Atomic `replace` succeeds AT FULL CAPACITY (2/2 -> 2/2, 0 net slots), switches model, and preserves the worktree!
+      const replaceRes = await swarmTool.execute(
+        { action: 'replace', name: 'coder', model: 'anthropic/claude-sonnet' },
+        { agent: host.root, signal },
+      ) as string
+      expect(replaceRes).toContain('Replaced @coder with @coder-2')
+      expect(replaceRes).toContain('inherited isolated workspace')
+      expect(replaceRes).toContain('2/2 live, 0 net slots')
+
+      // Uncommitted WIP file is still intact on disk at the inherited workspacePath
+      expect(existsSync(wipPath)).toBe(true)
+      expect(await readFile(wipPath, 'utf8')).toBe('export const auth = true\n')
+
+      const statusAfter = JSON.parse(await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string)
+      const oldCoder = statusAfter.members.find((m: any) => m.name === 'coder')
+      const newCoder = statusAfter.members.find((m: any) => m.name === 'coder-2')
+      expect(oldCoder.state).toBe('killed')
+      expect(oldCoder.replacedBy).toBe('coder-2')
+      expect(newCoder.state).toBe('waiting')
+      expect(newCoder.model).toBe('anthropic/claude-sonnet')
+      expect(newCoder.workspacePath).toBe(coderRow.workspacePath)
+      expect(newCoder.branch).toBe(coderRow.branch)
+
+      // Orphan workspace cleanup must preserve the inherited worktree
+      const orphanRes = await service.cleanupOrphanWorkspaces(host.root)
+      expect(orphanRes.removed).toEqual([])
+      expect(existsSync(wipPath)).toBe(true)
+
+      // Safe-kill guard refuses deleting coder-2 while wip-auth.ts is uncommitted unless force: true
+      await expect(
+        swarmTool.execute({ action: 'kill', name: 'coder-2' }, { agent: host.root, signal }),
+      ).rejects.toThrow(/unlanded work.*1 uncommitted file/)
+      expect(existsSync(wipPath)).toBe(true)
+
+      // Force kill removes it cleanly
+      const forceKillRes = await swarmTool.execute(
+        { action: 'kill', name: 'coder-2', force: true },
+        { agent: host.root, signal },
+      ) as string
+      expect(forceKillRes).toContain('Permanently killed @coder-2')
+      expect(existsSync(coderRow.workspacePath)).toBe(false)
+    } finally {
+      await rm(repo, { recursive: true, force: true }).catch(() => undefined)
+      await rm(wsRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('tracks [done] workers, supports batch/filter safe kill, clamps to host maxActiveSubagents, and wires HTTP resume/replace/kill', async () => {
+    const repo = await initTempGitRepo()
+    const wsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-batch-ws-'))
+    try {
+      // Host cap (4) clamps plugin config (10)
+      const host = createMockHost({ cwd: repo, maxActiveSubagents: 4 })
+      await apply(host.ctx, { maxLiveWorkers: 10, enableWorkspaces: true })
+      const service = host.getService()!
+      service.workspaceRootDir = wsRoot
+
+      const swarmTool = host.tools.get('swarm')!
+      const postTool = host.tools.get('swarm_post')!
+      const signal = new AbortController().signal
+
+      await swarmTool.execute({ action: 'add', name: 'docs', brief: 'Write docs.' }, { agent: host.root, signal })
+      await swarmTool.execute({ action: 'add', name: 'lint', brief: 'Run lint.' }, { agent: host.root, signal })
+      await swarmTool.execute({ action: 'add', name: 'dirty-dev', brief: 'Edit code.', workspace: 'share' }, { agent: host.root, signal })
+      await swarmTool.execute({ action: 'add', name: 'idle-dev', brief: 'Stand by.' }, { agent: host.root, signal })
+
+      // 4/4 capacity hit because host maxActiveSubagents = 4
+      const docs = [...host.agents.values()].find(a => a.id.includes('docs'))!
+      const lint = [...host.agents.values()].find(a => a.id.includes('lint'))!
+      const dirtyDev = [...host.agents.values()].find(a => a.id.includes('dirty-dev'))!
+
+      await postTool.execute({ message: '@coordinator [done] Docs updated.' }, { agent: docs, signal })
+      await postTool.execute({ message: '@coordinator [done] Lint clean.' }, { agent: lint, signal })
+      await postTool.execute({ message: '@coordinator [done] Code edited.' }, { agent: dirtyDev, signal })
+
+      // Make dirty-dev's worktree dirty
+      const status1 = JSON.parse(await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string)
+      expect(status1.capacity).toBe('4/4 live workers')
+      expect(status1.reclaimable.done).toEqual(['docs', 'lint', 'dirty-dev'])
+      const dirtyRow = status1.members.find((m: any) => m.name === 'dirty-dev')
+      await writeFile(join(dirtyRow.workspacePath, 'uncommitted.ts'), 'export {}\n', 'utf8')
+
+      // Capacity error cites finished [done] workers
+      await expect(
+        swarmTool.execute({ action: 'add', name: 'extra', brief: 'Blocked.' }, { agent: host.root, signal }),
+      ).rejects.toThrow(/Finished \(\[done\]\): @docs, @lint, @dirty-dev/)
+
+      // Safe batch filter kill retires clean done workers (docs, lint) and skips dirty-dev
+      const pruneRes = await swarmTool.execute({ action: 'kill', filter: 'done' }, { agent: host.root, signal }) as string
+      expect(pruneRes).toContain('@docs')
+      expect(pruneRes).toContain('@lint')
+      expect(pruneRes).toContain('Skipped: @dirty-dev')
+      expect(pruneRes).toContain('Live workers: 2/4')
+
+      // Batch `names[]` kill skips coordinator gracefully and kills idle-dev
+      const batchRes = await swarmTool.execute(
+        { action: 'kill', names: ['coordinator', 'idle-dev'] },
+        { agent: host.root, signal },
+      ) as string
+      expect(batchRes).toContain('Permanently killed @idle-dev')
+      expect(batchRes).toContain('Skipped: @coordinator')
+      expect(batchRes).toContain('Live workers: 1/4')
+
+      // HTTP route supports `resume` and `kill` (force: true)
+      const postAction = host.routes.get('/api/swarm.action')!
+      const resumeResp = await postAction(new Request('http://localhost/api/swarm.action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'root-session', action: 'resume', name: 'dirty-dev' }),
+      }))
+      expect((await resumeResp.json() as any).ok).toBe(true)
+
+      const killResp = await postAction(new Request('http://localhost/api/swarm.action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'root-session', action: 'kill', name: 'dirty-dev', force: true }),
+      }))
+      const killBody = await killResp.json() as any
+      expect(killBody.ok).toBe(true)
+      expect(killBody.data.liveWorkers).toBe(0)
+    } finally {
+      await rm(repo, { recursive: true, force: true }).catch(() => undefined)
+      await rm(wsRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
   })
 })

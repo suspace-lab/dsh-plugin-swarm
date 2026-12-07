@@ -5,6 +5,10 @@
 
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed'
 
+export type SwarmMemberPhase = 'starting' | 'running' | 'idle' | 'failed' | 'killed'
+
+export type SwarmKillFilter = 'done' | 'failed' | 'stopped'
+
 export type SwarmWakeMode = 'mentions' | 'anything' | 'working'
 
 export type SwarmWorkspaceMode = 'inherit' | 'share' | 'branch'
@@ -59,6 +63,20 @@ export interface SwarmMemberRecord {
   readonly waitSince?: number
   /** Current wake mode (`mentions`, `anything`, or `working`). */
   readonly wakeMode?: SwarmWakeMode
+  /** Durable lifecycle phase distinguishing normal idle/stopped from runtime failures. */
+  readonly phase?: SwarmMemberPhase
+  /** Stop reason from the most recent turn or activation settlement. */
+  readonly lastStopReason?: string
+  /** Most recent runtime or wake error message, cleared once the member runs cleanly again. */
+  readonly lastError?: string
+  /** Consecutive runtime/wake failure count (reset on healthy completion or resume). */
+  readonly failureCount?: number
+  /** Board `#seq` of this worker's `[done]` completion post, cleared if assigned new work. */
+  readonly doneSeq?: number
+  /** Replacement worker name when retired via `replace`. */
+  readonly replacedBy?: string
+  /** True when this worker's isolated workspace ownership was transferred to a replacement worker. */
+  readonly workspaceTransferred?: boolean
 }
 
 export interface SwarmMemberView extends Omit<SwarmMemberRecord, 'killed'> {
@@ -170,7 +188,25 @@ export type SwarmHttpActionRequest =
       readonly provider?: string
     }
   | { readonly sessionId: string; readonly action: 'model'; readonly name?: string; readonly model: string; readonly reason?: string }
-  | { readonly sessionId: string; readonly action: 'kill'; readonly name: string }
+  | { readonly sessionId: string; readonly action: 'resume'; readonly name: string; readonly message?: string; readonly model?: string }
+  | {
+      readonly sessionId: string
+      readonly action: 'replace'
+      readonly name: string
+      readonly newName?: string
+      readonly brief?: string
+      readonly model?: string
+      readonly preserveWorkspace?: boolean
+      readonly provider?: string
+    }
+  | {
+      readonly sessionId: string
+      readonly action: 'kill'
+      readonly name?: string
+      readonly names?: readonly string[]
+      readonly filter?: SwarmKillFilter
+      readonly force?: boolean
+    }
   | { readonly sessionId: string; readonly action: 'interrupt'; readonly name: string }
 
 export interface SwarmHttpErrorResponse {

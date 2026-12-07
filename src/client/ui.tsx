@@ -34,6 +34,7 @@ export const Icon = {
   Search: (p: IconProps) => <Svg {...p}><circle cx="7" cy="7" r="4.25" /><path d="m10.2 10.2 3.3 3.3" /></Svg>,
   X: (p: IconProps) => <Svg {...p}><path d="m4 4 8 8M12 4l-8 8" /></Svg>,
   At: (p: IconProps) => <Svg {...p}><circle cx="8" cy="8" r="2.5" /><path d="M10.5 8v1a1.75 1.75 0 0 0 3.5 0V8a6 6 0 1 0-2.4 4.8" /></Svg>,
+  Play: (p: IconProps) => <Svg {...p}><path d="M5 3.5 12.5 8 5 12.5z" /></Svg>,
   Stop: (p: IconProps) => <Svg {...p}><rect x="4.5" y="4.5" width="7" height="7" rx="1.2" /></Svg>,
   Trash: (p: IconProps) => <Svg {...p}><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" /></Svg>,
   Chevron: (p: IconProps) => <Svg {...p}><path d="m4.5 6 3.5 3.5L11.5 6" /></Svg>,

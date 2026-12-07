@@ -28,6 +28,14 @@ export interface ProvisionedWorkspace {
   readonly gitBranch?: string
 }
 
+export interface WorkspaceSafetyReport {
+  readonly safe: boolean
+  readonly exists: boolean
+  readonly dirtyFiles: number
+  readonly unmergedCommits: number
+  readonly reason?: string
+}
+
 async function runGit(args: readonly string[], cwd: string): Promise<string> {
   const { stdout } = await execFileAsync('git', [...args], {
     cwd,
@@ -98,6 +106,77 @@ export async function provisionWorkerWorkspace(options: {
     provisionedRoot: targetRoot,
     gitBranch: branchName,
   }
+}
+
+/**
+ * Inspect an isolated worker workspace (`share` worktree or `branch` clone) for
+ * unlanded work (uncommitted changes or commits not yet merged into the parent repo's `HEAD`).
+ * Used by safe `kill` / batch cleanup to avoid silently destroying unfinished edits.
+ */
+export async function inspectWorkspaceSafety(options: {
+  readonly mode: SwarmWorkspaceMode
+  readonly workspacePath: string
+  readonly gitBranch?: string
+  readonly baseCwd: string
+}): Promise<WorkspaceSafetyReport> {
+  const { mode, workspacePath, gitBranch, baseCwd } = options
+  if (mode === 'inherit') {
+    return { safe: true, exists: true, dirtyFiles: 0, unmergedCommits: 0 }
+  }
+  if (!existsSync(workspacePath)) {
+    return { safe: true, exists: false, dirtyFiles: 0, unmergedCommits: 0 }
+  }
+
+  let dirtyFiles = 0
+  try {
+    const statusOut = await runGit(['status', '--porcelain'], workspacePath)
+    if (statusOut !== '') {
+      dirtyFiles = statusOut.split('\n').filter(line => line.trim() !== '').length
+    }
+  } catch {
+    // Non-git or unreadable directory: do not block cleanup indefinitely.
+  }
+
+  let unmergedCommits = 0
+  try {
+    if (mode === 'share') {
+      const repoRoot = await findGitRepoRoot(baseCwd)
+      if (repoRoot) {
+        const ref = gitBranch || await runGit(['rev-parse', 'HEAD'], workspacePath)
+        if (ref) {
+          const countRaw = await runGit(['rev-list', '--count', `HEAD..${ref}`], repoRoot)
+          const parsed = Number.parseInt(countRaw, 10)
+          if (Number.isFinite(parsed) && parsed > 0) unmergedCommits = parsed
+        }
+      }
+    } else {
+      // `branch` (independent local clone): compare against parent repo's HEAD commit if reachable.
+      const parentHead = await runGit(['rev-parse', 'HEAD'], baseCwd).catch(() => '')
+      const baseRef = parentHead || 'origin/HEAD'
+      const countRaw = await runGit(['rev-list', '--count', `${baseRef}..HEAD`], workspacePath)
+      const parsed = Number.parseInt(countRaw, 10)
+      if (Number.isFinite(parsed) && parsed > 0) unmergedCommits = parsed
+    }
+  } catch {
+    // Best-effort unmerged check.
+  }
+
+  if (dirtyFiles > 0 || unmergedCommits > 0) {
+    const parts: string[] = []
+    if (dirtyFiles > 0) parts.push(`${dirtyFiles} uncommitted file(s)`)
+    if (unmergedCommits > 0) {
+      parts.push(`${unmergedCommits} unmerged commit(s)${gitBranch ? ` on ${gitBranch}` : ''}`)
+    }
+    return {
+      safe: false,
+      exists: true,
+      dirtyFiles,
+      unmergedCommits,
+      reason: parts.join(', '),
+    }
+  }
+
+  return { safe: true, exists: true, dirtyFiles: 0, unmergedCommits: 0 }
 }
 
 export async function cleanupWorkerWorkspace(options: {

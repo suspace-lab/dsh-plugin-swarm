@@ -5,7 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { cleanupOrphanWorkspaces, cleanupWorkerWorkspace, provisionWorkerWorkspace } from '../src/host/workspace.ts'
+import {
+  cleanupOrphanWorkspaces,
+  cleanupWorkerWorkspace,
+  inspectWorkspaceSafety,
+  provisionWorkerWorkspace,
+} from '../src/host/workspace.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -122,5 +127,69 @@ describe('workspace isolation manager', () => {
 
     // Clean up remaining active worktree
     await cleanupWorkerWorkspace({ mode: 'share', workspacePath: active.workspacePath, baseCwd: repo })
+  })
+
+  it('detects uncommitted edits and unmerged commits via inspectWorkspaceSafety', async () => {
+    const repo = await initTempGitRepo()
+    const wsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-ws-'))
+    dirsToClean.push(repo, wsRoot)
+
+    const shared = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-safe-1',
+      workerName: 'author',
+      workspaceRootDir: wsRoot,
+    })
+
+    // Fresh worktree is clean and merged.
+    const clean = await inspectWorkspaceSafety({
+      mode: 'share',
+      workspacePath: shared.workspacePath,
+      gitBranch: shared.gitBranch,
+      baseCwd: repo,
+    })
+    expect(clean.safe).toBe(true)
+    expect(clean.dirtyFiles).toBe(0)
+    expect(clean.unmergedCommits).toBe(0)
+
+    // Uncommitted file marks worktree unsafe.
+    await writeFile(join(shared.workspacePath, 'wip.ts'), 'export const x = 1\n', 'utf8')
+    const dirty = await inspectWorkspaceSafety({
+      mode: 'share',
+      workspacePath: shared.workspacePath,
+      gitBranch: shared.gitBranch,
+      baseCwd: repo,
+    })
+    expect(dirty.safe).toBe(false)
+    expect(dirty.dirtyFiles).toBe(1)
+    expect(dirty.unmergedCommits).toBe(0)
+
+    // Committing on the worker branch without merging into parent is still unsafe.
+    await execFileAsync('git', ['add', 'wip.ts'], { cwd: shared.workspacePath })
+    await execFileAsync('git', ['commit', '-m', 'wip feature'], { cwd: shared.workspacePath })
+    const unmerged = await inspectWorkspaceSafety({
+      mode: 'share',
+      workspacePath: shared.workspacePath,
+      gitBranch: shared.gitBranch,
+      baseCwd: repo,
+    })
+    expect(unmerged.safe).toBe(false)
+    expect(unmerged.dirtyFiles).toBe(0)
+    expect(unmerged.unmergedCommits).toBe(1)
+
+    // Merging the branch into parent makes the worktree safe to remove.
+    await execFileAsync('git', ['merge', shared.gitBranch!], { cwd: repo })
+    const merged = await inspectWorkspaceSafety({
+      mode: 'share',
+      workspacePath: shared.workspacePath,
+      gitBranch: shared.gitBranch,
+      baseCwd: repo,
+    })
+    expect(merged.safe).toBe(true)
+    expect(merged.dirtyFiles).toBe(0)
+    expect(merged.unmergedCommits).toBe(0)
+
+    await cleanupWorkerWorkspace({ mode: 'share', workspacePath: shared.workspacePath, baseCwd: repo })
   })
 })
