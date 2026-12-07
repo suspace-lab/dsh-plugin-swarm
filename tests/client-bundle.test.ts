@@ -125,18 +125,28 @@ describe('built DSH artifacts & packaging verification', () => {
     expect(typeof mod.apply).toBe('function')
   })
 
-  it('package.json files whitelist includes the repair script and locale manifests referenced in README', () => {
+  it('package.json files whitelist includes the icon, repair script, and locale manifests referenced in README', () => {
     const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')) as {
+      icon?: string
       files: string[]
       exports: Record<string, string>
       dsh: { client: { inject: string[] } }
     }
+    expect(pkg.icon).toBe('./icon.svg')
+    expect(pkg.exports['./icon']).toBe('./icon.svg')
+    expect(pkg.files).toContain('icon.svg')
     expect(pkg.files).toContain('scripts/repair-session-swarm-events.mjs')
     expect(pkg.files).toContain('locale/*.json')
     expect(pkg.exports['./locale/*.json']).toBe('./locale/*.json')
     expect(pkg.dsh.client.inject).not.toContain('@deepseek-ai/dsh-client-ui-session')
 
     // All declared runtime/doc files actually exist on disk
+    const iconPath = resolve(ROOT, 'icon.svg')
+    expect(existsSync(iconPath)).toBe(true)
+    const iconSvg = readFileSync(iconPath, 'utf8')
+    expect(iconSvg).toContain('<svg')
+    expect(iconSvg).toContain('viewBox="0 0 36 36"')
+    expect(Buffer.byteLength(iconSvg, 'utf8')).toBeLessThan(256 * 1024)
     expect(existsSync(resolve(ROOT, 'scripts/repair-session-swarm-events.mjs'))).toBe(true)
     expect(existsSync(resolve(ROOT, 'locale/en.json'))).toBe(true)
     expect(existsSync(resolve(ROOT, 'locale/zh.json'))).toBe(true)
