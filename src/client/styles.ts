@@ -8,35 +8,33 @@
 const STYLE_ID = 'dsh-plugin-swarm-styles'
 
 const CSS_TEXT = `
-.sw-root, .sw-compact {
-  --sw-accent: var(--color-accent, var(--color-brand, #4d6bfe));
-  --sw-accent-fg: #fff;
+.sw-root {
+  --sw-accent: var(--dsw-alias-state-business-primary, var(--dsw-alias-button-info-fill, currentColor));
+  --sw-accent-fg: var(--dsw-alias-label-primary-foreground, #fff);
   --sw-accent-soft: color-mix(in srgb, var(--sw-accent) 13%, transparent);
   --sw-accent-line: color-mix(in srgb, var(--sw-accent) 38%, transparent);
-  --sw-fg: var(--color-text-primary, var(--dsw-alias-label-primary, currentColor));
-  --sw-muted: var(--color-text-secondary, color-mix(in srgb, currentColor 58%, transparent));
-  --sw-faint: var(--color-text-tertiary, color-mix(in srgb, currentColor 50%, transparent));
-  --sw-bg: var(--color-bg-primary, var(--dsw-alias-bg-layer-1, transparent));
-  /* DSH theme tokens first; never fall back to the UA Canvas colour, which is white in a
-     dark host that does not declare color-scheme. */
-  --sw-elev: var(--color-bg-elevated, var(--color-bg-secondary, var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, color-mix(in srgb, currentColor 6%, transparent)))));
-  /* Floating surfaces (menus, sheets) must be opaque: layer the elevated tint over a solid base. */
-  --sw-base: var(--dsw-alias-bg-layer-1, var(--color-bg-primary, Canvas));
-  --sw-popover: var(--color-bg-elevated, var(--dsw-alias-bg-layer-2, color-mix(in srgb, currentColor 7%, var(--sw-base))));
+  --sw-fg: var(--dsw-alias-label-primary, currentColor);
+  --sw-muted: var(--dsw-alias-label-secondary, color-mix(in srgb, currentColor 58%, transparent));
+  --sw-faint: var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 50%, transparent));
+  --sw-bg: var(--dsw-alias-bg-base, var(--dsw-alias-bg-layer-1, transparent));
+  --sw-elev: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, color-mix(in srgb, currentColor 6%, transparent)));
+  /* Floating surfaces (menus, sheets) must use DSH's opaque overlay/layer tokens. */
+  --sw-base: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, transparent));
+  --sw-popover: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-2, color-mix(in srgb, currentColor 7%, var(--sw-base))));
   --sw-surface: color-mix(in srgb, currentColor 4%, transparent);
   --sw-hover: color-mix(in srgb, currentColor 7%, transparent);
   --sw-active: color-mix(in srgb, currentColor 11%, transparent);
-  --sw-border: var(--color-border-subtle, color-mix(in srgb, currentColor 12%, transparent));
-  --sw-border-strong: color-mix(in srgb, currentColor 20%, transparent);
-  --sw-working: #3b82f6;
-  --sw-waiting: #10b981;
-  --sw-stopped: #f59e0b;
-  --sw-killed: #9ca3af;
-  --sw-danger: #ef4444;
-  --sw-radius: 8px;
-  --sw-radius-sm: 6px;
-  --sw-ease: cubic-bezier(.2, .8, .2, 1);
-  --sw-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  --sw-border: var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  --sw-border-strong: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 20%, transparent));
+  --sw-working: var(--dsw-alias-state-business-primary, currentColor);
+  --sw-waiting: var(--dsw-alias-state-success-primary, currentColor);
+  --sw-stopped: var(--dsw-alias-state-warn-primary, currentColor);
+  --sw-killed: var(--dsw-alias-state-idle-primary, color-mix(in srgb, currentColor 45%, transparent));
+  --sw-danger: var(--dsw-alias-state-error-primary, currentColor);
+  --sw-radius: var(--dsw-radius-sm, 8px);
+  --sw-radius-sm: var(--dsw-radius-xs, 4px);
+  --sw-ease: var(--ds-ease-in-out, cubic-bezier(.2, .8, .2, 1));
+  --sw-mono: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
 }
 
 .sw-root {
@@ -55,8 +53,8 @@ const CSS_TEXT = `
   min-height: 0;
   min-width: 0;
   overflow: hidden;
-  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  font-size: 12.5px;
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
   line-height: 1.45;
   color: var(--sw-fg);
   background: var(--sw-bg);
@@ -77,7 +75,7 @@ const CSS_TEXT = `
   border-radius: 4px;
   background: var(--sw-surface);
 }
-.sw-root kbd, .sw-compact kbd {
+.sw-root kbd {
   font-family: var(--sw-mono);
   font-size: 10px;
   padding: 0 4px;
@@ -85,6 +83,17 @@ const CSS_TEXT = `
   border: 1px solid var(--sw-border);
   background: var(--sw-surface);
   color: var(--sw-muted);
+}
+.sw-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 .sw-muted { color: var(--sw-muted); }
 .sw-small { font-size: 11px; }
@@ -119,7 +128,6 @@ const CSS_TEXT = `
 .sw-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--sw-accent) 88%, black); }
 .sw-btn-danger { color: var(--sw-danger) !important; border-color: color-mix(in srgb, var(--sw-danger) 45%, transparent); }
 .sw-btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--sw-danger) 12%, transparent); }
-.sw-btn-sm { height: 24px; padding: 0 8px; font-size: 11.5px; }
 .sw-btn-xs { height: 22px; padding: 0 7px; font-size: 11px; }
 .sw-btn-lg { height: 32px; padding: 0 16px; font-size: 13px; }
 
@@ -166,17 +174,14 @@ const CSS_TEXT = `
 .sw-link-btn:hover:not(:disabled) { text-decoration: underline; }
 .sw-link-btn:disabled { opacity: .5; }
 
-.sw-root :focus-visible {
-  outline: 2px solid var(--sw-accent-line);
-  outline-offset: 1px;
-}
-/* Inputs inside a styled container show the container's focus ring instead. */
+/* Delegate focus ring to styled containers while preserving DSH's global focus.css
+   (which hides pointer-initiated focus outlines via --dsw-focus-ring-color). */
 .sw-root .sw-composer-input:focus-visible,
 .sw-root .sw-search input:focus-visible,
 .sw-root .sw-input:focus-visible,
 .sw-root .sw-title-input:focus-visible,
 .sw-root .sw-select-btn select:focus-visible { outline: none; }
-.sw-root .sw-select-btn:focus-within { box-shadow: 0 0 0 2px var(--sw-accent-line); }
+.sw-root .sw-select-btn:focus-within { box-shadow: 0 0 0 var(--dsw-focus-ring-width, 2px) var(--dsw-focus-ring-color, var(--sw-accent-line)); }
 
 /* ---------------- Header ---------------- */
 .sw-header {
@@ -200,6 +205,12 @@ const CSS_TEXT = `
   background: var(--sw-accent-soft);
 }
 .sw-header-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sw-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
 .sw-title {
   margin: 0;
   font-size: 13.5px;
@@ -210,6 +221,14 @@ const CSS_TEXT = `
   text-overflow: ellipsis;
   cursor: text;
 }
+.sw-title-edit {
+  width: 18px;
+  height: 18px;
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+.sw-title-wrap:hover .sw-title-edit,
+.sw-title-wrap:focus-within .sw-title-edit { opacity: 1; }
 .sw-title-input {
   font: inherit;
   font-size: 13.5px;
@@ -276,7 +295,7 @@ const CSS_TEXT = `
 /* ---------------- Add worker sheet (overlay, keeps feed layout intact) ---------------- */
 .sw-overlay {
   position: absolute;
-  inset: 52px 0 0 0;
+  inset: 52px 0 var(--dsh-composer-height, 0px) 0;
   z-index: 10;
   padding: 8px 10px 12px;
   overflow-y: auto;
@@ -454,17 +473,30 @@ const CSS_TEXT = `
   position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 5px 6px;
+  gap: 6px;
+  padding: 3px 6px 3px 3px;
   border-radius: var(--sw-radius);
-  cursor: pointer;
-  outline: none;
   transition: background 120ms ease, opacity 120ms ease;
 }
-.sw-member:hover, .sw-member:focus-visible { background: var(--sw-hover); }
+.sw-member:hover { background: var(--sw-hover); }
 .sw-member.is-selected { background: var(--sw-accent-soft); box-shadow: inset 2px 0 0 var(--sw-accent); }
 .sw-member.is-pending { opacity: .6; }
-.sw-member[data-state="killed"] { opacity: .5; cursor: default; }
+.sw-member[data-state="killed"] { opacity: .5; }
+.sw-member-select {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 3px;
+  border: 0;
+  border-radius: var(--sw-radius-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.sw-member[data-state="killed"] .sw-member-select { cursor: default; }
 .sw-member-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .sw-member-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .sw-member-name { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -704,7 +736,7 @@ const CSS_TEXT = `
 }
 .sw-unread-divider-label { flex-shrink: 0; }
 .sw-hl {
-  background: color-mix(in srgb, #facc15 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--sw-stopped)) 45%, transparent);
   color: inherit;
   border-radius: 2px;
   padding: 0 1px;
@@ -942,43 +974,6 @@ const CSS_TEXT = `
 .sw-skel-row { height: 34px; }
 .sw-skel-block { height: 120px; }
 
-/* ---------------- Compact session panel ---------------- */
-.sw-compact {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 4px 0;
-  font-size: 12px;
-}
-.sw-compact-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.sw-compact-title { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sw-compact-count { font-size: 11px; color: var(--sw-muted); font-variant-numeric: tabular-nums; }
-.sw-compact-members { display: flex; flex-wrap: wrap; gap: 4px; }
-.sw-compact-member {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 7px 0 3px;
-  border-radius: 11px;
-  background: var(--sw-surface);
-  font-size: 11px;
-}
-.sw-compact-latest {
-  display: flex;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: var(--sw-radius-sm);
-  background: var(--sw-surface);
-  font-size: 11.5px;
-  color: var(--sw-muted);
-  min-width: 0;
-}
-.sw-compact-latest b { color: var(--sw-fg); font-weight: 600; flex-shrink: 0; }
-.sw-compact-latest span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sw-compact .sw-btn { align-self: flex-start; }
-.sw-compact .sw-status { border-color: var(--sw-bg); }
-
 /* ---------------- Motion ---------------- */
 @keyframes sw-spin { to { transform: rotate(360deg); } }
 @keyframes sw-fade { from { opacity: 0; } to { opacity: 1; } }
@@ -988,7 +983,7 @@ const CSS_TEXT = `
 @keyframes sw-pop { from { opacity: 0; transform: translate(-50%, 6px); } to { opacity: 1; transform: translate(-50%, 0); } }
 @keyframes sw-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) {
-  .sw-root *, .sw-compact * { animation: none !important; transition: none !important; }
+  .sw-root * { animation: none !important; transition: none !important; }
 }
 `
 

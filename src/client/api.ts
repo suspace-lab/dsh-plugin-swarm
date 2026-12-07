@@ -69,17 +69,6 @@ export async function fetchSwarmStatePayload(
   return readJson<SwarmStateResponse>(res)
 }
 
-/** Backwards-compatible full-state fetch. */
-export async function fetchSwarmState(
-  sessionId: string,
-  includeModels = false,
-  signal?: AbortSignal,
-): Promise<SwarmView> {
-  const payload = await fetchSwarmStatePayload(sessionId, { includeModels, ...(signal ? { signal } : {}) })
-  if ('unchanged' in payload) throw new Error('Unexpected conditional response')
-  return payload
-}
-
 /** Page older board history (newer hosts only). */
 export async function fetchSwarmMessages(
   sessionId: string,

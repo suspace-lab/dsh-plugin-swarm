@@ -105,12 +105,26 @@ export function patchMember(
   return changed ? next : members
 }
 
-/** Append one post and advance `nextPostSeq`. */
-export function withPost(state: SwarmStateSnapshot, post: SwarmBoardPost): SwarmStateSnapshot {
+/** Compute the highest board sequence number assigned so far (survives oldest-post trimming). */
+export function headSeqOf(state: SwarmStateSnapshot): number {
+  const tailSeq = state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0
+  return Math.max(tailSeq, state.nextPostSeq - 1, 0)
+}
+
+/** Append one post, trim oldest posts when `maxPosts` is exceeded, and advance `nextPostSeq`. */
+export function withPost(
+  state: SwarmStateSnapshot,
+  post: SwarmBoardPost,
+  maxPosts?: number,
+): SwarmStateSnapshot {
+  const appended = [...state.posts, post]
+  const posts = maxPosts !== undefined && maxPosts > 0 && appended.length > maxPosts
+    ? appended.slice(appended.length - maxPosts)
+    : appended
   return {
     ...state,
     active: true,
-    posts: [...state.posts, post],
+    posts,
     nextPostSeq: Math.max(state.nextPostSeq, post.seq + 1),
   }
 }

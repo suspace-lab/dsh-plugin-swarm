@@ -134,6 +134,10 @@ export interface SwarmView {
   readonly postsOffset?: number
   /** Lightweight stall hint when live workers are all idle with unresolved board activity. */
   readonly stallWarning?: string
+  /** False when the plugin fell back to in-memory storage or encountered a persistence error. */
+  readonly durable?: boolean
+  /** Most recent storage persistence error, if any. */
+  readonly persistenceError?: string
   readonly members: readonly SwarmMemberView[]
   readonly posts: readonly SwarmBoardPost[]
   readonly availableModels?: readonly SwarmModelOption[]
@@ -164,10 +168,12 @@ export interface SwarmPluginConfig {
   readonly defaultSpawnProvider?: string
   /** Default subagent backend provider for forked workers. Defaults to `fork`. */
   readonly defaultForkProvider?: string
-  /** Maximum board messages included in the wire projection / default tail view. Defaults to 300. */
+  /** Maximum board messages retained in the board snapshot (oldest trimmed when exceeded). Defaults to 300. */
   readonly maxBoardPosts?: number
   /** Maximum board posts per non-user member per 60 seconds (0 disables rate limiting). Defaults to 30. */
   readonly rateLimitPerMinute?: number
+  /** Optional subagent nesting depth override (defaults to host/user Settings policy when omitted). */
+  readonly maxDepth?: number
 }
 
 /** HTTP API request/response payloads for Desktop & WebUI client <-> host communication. */
@@ -284,6 +290,7 @@ export interface DshSubagentActivation {
   readonly result: Promise<{
     readonly stopReason: string
     readonly output?: readonly DshContentBlock[]
+    readonly diagnostic?: string
   }>
   dispose(): Promise<void>
 }
@@ -295,6 +302,7 @@ export interface DshSubagentRunEndInfo {
   readonly id: string
   readonly local: boolean
   readonly stopReason: string
+  readonly diagnostic?: string
   readonly lastAssistantMessage?: readonly DshContentBlock[]
 }
 
@@ -332,7 +340,13 @@ export interface DshToolDefinition {
     readonly schema: Record<string, unknown>
     render(args: unknown, value: unknown): DshContentBlock[]
   }
+  readonly timeoutMs?: number
+  isConcurrencySafe?(args: unknown): boolean
   execute(args: unknown, exec: DshToolRunContext): Promise<unknown>
+}
+
+export interface DshToolRegistrationOptions {
+  readonly when?: (context: { readonly agent?: DshAgent }) => boolean | Promise<boolean>
 }
 
 export interface DshLlmRuntime {
@@ -357,11 +371,22 @@ export interface DshCommandRegistration {
   readonly name: string
   readonly description: string
   readonly input?: { readonly hint?: string; readonly attachments?: boolean }
+  readonly recordInput?: boolean
   readonly handler: (ctx: {
     readonly agent: DshAgent
     readonly rawInput: string
     readonly attachments: readonly DshContentBlock[]
   }) => Promise<{ readonly kind: 'success' | 'error'; readonly text: string }> | { readonly kind: 'success' | 'error'; readonly text: string }
+}
+
+export interface DshLogger {
+  info?(...args: unknown[]): void
+  warn?(...args: unknown[]): void
+  error?(...args: unknown[]): void
+}
+
+export interface DshSandboxPolicy {
+  registerWritableRoot?(session: DshSession, root: string): void
 }
 
 export interface DshHostContext {
@@ -374,16 +399,24 @@ export interface DshHostContext {
   }
   readonly subagents: DshSubagentRuntime
   readonly tools: {
-    register(tool: DshToolDefinition): () => void
+    register(tool: DshToolDefinition, options?: DshToolRegistrationOptions): () => void
   }
   readonly systemPrompt: {
     section(spec: {
       readonly name: string
       readonly order: number
-      readonly retirement?: string
+      readonly interpolate?: boolean
+      readonly text: (ctx: { readonly agent?: DshAgent }) => string
+    }): () => void
+    context?(spec: {
+      readonly name: string
+      readonly order: number
+      readonly interpolate?: boolean
+      readonly required?: boolean
       readonly text: (ctx: { readonly agent?: DshAgent }) => string
     }): () => void
     getSectionOrder?(key: string): number
+    getContextOrder?(key: string): number
   }
   readonly workingDirectory?: {
     get(session: DshSession): string
@@ -393,6 +426,8 @@ export interface DshHostContext {
     register(command: DshCommandRegistration): () => void
   }
   readonly connection?: DshConnection
+  readonly logger?: DshLogger
+  readonly sandboxPolicy?: DshSandboxPolicy
   get<T = unknown>(name: string): T | undefined
   on(event: string, listener: (...args: any[]) => unknown, options?: { global?: boolean }): () => void
   effect(callback: () => (() => void | Promise<void>) | void, label?: string): () => void

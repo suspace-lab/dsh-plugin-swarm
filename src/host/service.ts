@@ -24,6 +24,7 @@ import type {
   DshAgent,
   DshContentBlock,
   DshHostContext,
+  DshSandboxPolicy,
   DshSession,
   DshSubagentActivation,
   DshSubagentRunEndInfo,
@@ -44,15 +45,19 @@ import type {
   SwarmWakeMode,
   SwarmWorkspaceMode,
 } from '../shared/types.ts'
-import { patchMember, upsertMember, withPost } from './state.ts'
+import { headSeqOf, patchMember, upsertMember, withPost } from './state.ts'
 import { SwarmStore } from './store.ts'
 import {
   cleanupOrphanWorkspaces,
   cleanupWorkerWorkspace,
+  findGitRepoRoot,
   inspectWorkspaceSafety,
   provisionWorkerWorkspace,
   type OrphanWorkspaceCleanupResult,
 } from './workspace.ts'
+
+const DEFAULT_WAIT_TIMEOUT_MS = 120_000
+const MAX_WAIT_TIMEOUT_MS = 300_000
 
 const NORMAL_STOP_REASONS = new Set([
   'completed',
@@ -64,11 +69,16 @@ const NORMAL_STOP_REASONS = new Set([
   'pause_turn',
 ])
 
-function isAbnormalStopReason(stopReason: string | undefined): boolean {
-  if (!stopReason) return false
+type ClassifiedStopReason = 'normal' | 'aborted' | 'refusal' | 'max-tokens' | 'error'
+
+function classifyStopReason(stopReason: string | undefined): ClassifiedStopReason {
+  if (!stopReason) return 'normal'
   const normalized = stopReason.trim().toLowerCase()
-  if (!normalized) return false
-  return !NORMAL_STOP_REASONS.has(normalized)
+  if (!normalized || NORMAL_STOP_REASONS.has(normalized)) return 'normal'
+  if (normalized === 'aborted' || normalized === 'cancelled' || normalized === 'canceled') return 'aborted'
+  if (normalized === 'refusal' || normalized === 'declined') return 'refusal'
+  if (normalized === 'max-tokens' || normalized === 'max_tokens' || normalized === 'length') return 'max-tokens'
+  return 'error'
 }
 
 export interface SwarmAddParams {
@@ -137,12 +147,14 @@ export interface SwarmReadBoardResult {
 export interface SwarmWaitParams {
   readonly since: number
   readonly mentionsOnly?: boolean
+  readonly timeoutMs?: number
   readonly signal: AbortSignal
 }
 
 export interface SwarmWaitResult {
   readonly woken: boolean
   readonly immediate: boolean
+  readonly timedOut?: boolean
   readonly head: number
   readonly since: number
   readonly posts: readonly SwarmBoardPost[]
@@ -173,6 +185,7 @@ export class SwarmService {
   readonly defaultForkProvider: string
   readonly maxBoardPosts: number
   readonly rateLimitPerMinute: number
+  readonly maxDepth?: number
 
   /** Durable board/roster state (storage domain, memory fallback). */
   private readonly store: SwarmStore
@@ -182,6 +195,8 @@ export class SwarmService {
   private readonly postedInCurrentTurn = new Set<string>()
   /** Deduplicates crash alerts when both `activation.result` and `subagent/end` fire for the same failure. */
   private readonly reportedFailureForTurn = new Set<string>()
+  /** Tracks worker sessionIds intentionally interrupted/disposed by kill, replace, or interrupt. */
+  private readonly interrupting = new Set<string>()
   /** Tracks board seqs directly delivered to idle members via `sendMessage` for park-guard accounting. */
   private readonly deliveredDirectSeqs = new Map<string, Set<number>>()
   /** Active `swarm_wait` waiters keyed by root sessionId. */
@@ -205,6 +220,9 @@ export class SwarmService {
     this.defaultForkProvider = config.defaultForkProvider ?? 'fork'
     this.maxBoardPosts = Math.max(20, config.maxBoardPosts ?? 300)
     this.rateLimitPerMinute = Math.max(0, config.rateLimitPerMinute ?? 30)
+    if (typeof config.maxDepth === 'number' && Number.isInteger(config.maxDepth) && config.maxDepth >= 1) {
+      this.maxDepth = config.maxDepth
+    }
     this.store = new SwarmStore(this.maxLiveWorkers)
   }
 
@@ -229,6 +247,7 @@ export class SwarmService {
     this.ctx.on('subagent/start', (info: { readonly id: string }) => {
       this.postedInCurrentTurn.delete(info.id)
       this.reportedFailureForTurn.delete(info.id)
+      this.interrupting.delete(info.id)
       this.markMemberRunning(info.id)
     })
   }
@@ -253,6 +272,24 @@ export class SwarmService {
     transition: (state: SwarmStateSnapshot) => SwarmStateSnapshot,
   ): SwarmStateSnapshot {
     return this.store.update(root.id, transition)
+  }
+
+  /** Apply one pure snapshot transition and await durable confirmation from the storage domain. */
+  private updateStateDurable(
+    root: DshAgent,
+    transition: (state: SwarmStateSnapshot) => SwarmStateSnapshot,
+  ): Promise<SwarmStateSnapshot> {
+    return this.store.updateDurable(root.id, transition)
+  }
+
+  /** True when board/roster writes are backed by an active storage domain without unrecovered errors. */
+  get isDurable(): boolean {
+    return this.store.isDurable
+  }
+
+  /** Most recent storage persistence error message, if any. */
+  get persistenceError(): string | undefined {
+    return this.store.lastError
   }
 
   /** Check whether a swarm is active on the caller's root session. */
@@ -377,7 +414,7 @@ export class SwarmService {
     const root = this.rootOf(caller)
     const state = this.stateOf(root.session)
     const callerName = this.rosterNameOf(caller)
-    const head = state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0
+    const head = headSeqOf(state)
     const limit = Math.min(200, Math.max(1, params.limit ?? 20))
 
     let selected: SwarmBoardPost[]
@@ -428,7 +465,7 @@ export class SwarmService {
     }
 
     const activeNames = state.members.filter(m => !m.killed).map(m => m.name)
-    const head = state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0
+    const head = headSeqOf(state)
     const postsAfter = state.posts.filter(p => p.seq > since)
 
     // `wait_check`: if a matching post already arrived after `since`, wake immediately to prevent lost wakeup.
@@ -447,6 +484,11 @@ export class SwarmService {
 
     params.signal.throwIfAborted()
 
+    const rawTimeout = params.timeoutMs
+    const timeoutMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.floor(rawTimeout))
+      : DEFAULT_WAIT_TIMEOUT_MS
+
     const wakeMode: SwarmWakeMode = mentionsOnly ? 'mentions' : 'anything'
     this.recordMemberWait(root, callerName, wakeMode, since)
 
@@ -456,6 +498,8 @@ export class SwarmService {
         bucket = new Set()
         this.waiters.set(root.id, bucket)
       }
+
+      let timer: ReturnType<typeof setTimeout> | undefined
 
       const onAbort = () => {
         waiter.cleanup()
@@ -472,6 +516,10 @@ export class SwarmService {
         resolve,
         reject,
         cleanup: () => {
+          if (timer !== undefined) {
+            clearTimeout(timer)
+            timer = undefined
+          }
           params.signal.removeEventListener('abort', onAbort)
           bucket?.delete(waiter)
           if (bucket && bucket.size === 0) {
@@ -479,6 +527,20 @@ export class SwarmService {
           }
         },
       }
+
+      timer = setTimeout(() => {
+        waiter.cleanup()
+        this.recordMemberWait(root, callerName, 'working')
+        const latestState = this.stateOf(root.session)
+        resolve({
+          woken: false,
+          immediate: false,
+          timedOut: true,
+          head: headSeqOf(latestState),
+          since,
+          posts: [],
+        })
+      }, timeoutMs)
 
       bucket.add(waiter)
       params.signal.addEventListener('abort', onAbort, { once: true })
@@ -506,7 +568,7 @@ export class SwarmService {
             workspacePath: this.cwdOf(root),
             killed: false,
             createdAt: Date.now(),
-            lastReadSeq: state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0,
+            lastReadSeq: headSeqOf(state),
             lastNudgedSeq: 0,
             wakeMode: 'mentions',
           }
@@ -722,7 +784,7 @@ export class SwarmService {
 
       // Public board post announcing the assignment via @mention.
       const boardMessage = `@${workerName} ${assignmentText}`
-      const post = this.appendBoardPost(root, {
+      const post = await this.appendBoardPostDurable(root, {
         author: isUser ? 'user' : callerName,
         authorRole: isUser ? 'user' : (callerName === COORDINATOR_NAME ? 'coordinator' : 'worker'),
         content: boardMessage,
@@ -760,7 +822,7 @@ export class SwarmService {
               ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
             },
           } : {}),
-          maxDepth: 4,
+          ...(this.maxDepth !== undefined ? { maxDepth: this.maxDepth } : {}),
         })
       } catch (error) {
         // Roll back provisioned worktree/clone on startup failure.
@@ -770,6 +832,10 @@ export class SwarmService {
           baseCwd,
         }).catch(() => undefined)
         throw error
+      }
+
+      if (provisioned.mode === 'share') {
+        await this.registerShareWritableRoot(activation.childId, baseCwd)
       }
 
       this.activations.set(activation.childId, activation)
@@ -794,7 +860,7 @@ export class SwarmService {
         wakeMode: 'working',
         phase: 'running',
       }
-      this.updateState(root, current => ({ ...current, active: true, members: upsertMember(current.members, record) }))
+      await this.updateStateDurable(root, current => ({ ...current, active: true, members: upsertMember(current.members, record) }))
       spawnedRecords.push(record)
     }
 
@@ -841,7 +907,7 @@ export class SwarmService {
     }
 
     const mentions = extractMentions(trimmed, activeNameSet)
-    const post = this.appendBoardPost(root, {
+    const post = await this.appendBoardPostDurable(root, {
       author: authorName,
       authorRole,
       content: trimmed,
@@ -1231,6 +1297,7 @@ export class SwarmService {
     // 1. Free the old worker's runtime activation BEFORE starting the replacement so
     //    DSH's `maxActiveSubagents` slot is also freed at capacity.
     this.rejectWaitersForMember(root.id, target.name, `Worker @${target.name} is being replaced by @${newName}.`)
+    this.interrupting.add(target.sessionId)
     try {
       this.ctx.subagents.interrupt(target.sessionId, authority)
     } catch {
@@ -1244,6 +1311,7 @@ export class SwarmService {
     this.deliveredDirectSeqs.delete(target.sessionId)
     this.postedInCurrentTurn.delete(target.sessionId)
     this.reportedFailureForTurn.delete(target.sessionId)
+    this.postRateWindows.delete(`${root.id}:${target.name}`)
 
     // 2. Provision a workspace only if we are NOT inheriting the old worker's isolated workspace.
     let workspaceMode: SwarmWorkspaceMode = target.workspaceMode
@@ -1279,7 +1347,7 @@ export class SwarmService {
     ].filter((line): line is string => Boolean(line)).join(' ')
 
     // Public brief post for the replacement worker.
-    const post = this.appendBoardPost(root, {
+    const post = await this.appendBoardPostDurable(root, {
       author: isUser ? 'user' : callerName,
       authorRole: isUser ? 'user' : (callerName === COORDINATOR_NAME ? 'coordinator' : 'worker'),
       content: `@${newName} (replacing @${targetName}) ${assignmentText}`,
@@ -1324,7 +1392,7 @@ export class SwarmService {
             ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
           },
         } : {}),
-        maxDepth: 4,
+        ...(this.maxDepth !== undefined ? { maxDepth: this.maxDepth } : {}),
       })
     } catch (error) {
       if (provisionedFresh) {
@@ -1341,6 +1409,10 @@ export class SwarmService {
         `Replacement @${newName} failed to start: ${error instanceof Error ? error.message : String(error)}`,
       )
       throw error
+    }
+
+    if (workspaceMode === 'share') {
+      await this.registerShareWritableRoot(activation.childId, baseCwd)
     }
 
     this.activations.set(activation.childId, activation)
@@ -1376,7 +1448,7 @@ export class SwarmService {
     }
 
     // 4. Atomically retire the old worker tombstone and insert the replacement record.
-    this.updateState(root, current => {
+    await this.updateStateDurable(root, current => {
       const retiredMembers = patchMember(current.members, targetName, member => ({
         ...member,
         killed: true,
@@ -1393,7 +1465,7 @@ export class SwarmService {
       }
     })
 
-    this.appendBoardPost(root, {
+    await this.appendBoardPostDurable(root, {
       author: 'system',
       authorRole: 'system',
       content: `Worker @${targetName} was retired and replaced by @${newName}`
@@ -1570,6 +1642,7 @@ export class SwarmService {
       this.rejectWaitersForMember(root.id, target.name, `Worker @${target.name} was killed while waiting.`)
 
       // 2. Interrupt and dispose live subagent activation.
+      this.interrupting.add(target.sessionId)
       try {
         this.ctx.subagents.interrupt(target.sessionId, authority)
       } catch {
@@ -1583,6 +1656,7 @@ export class SwarmService {
       this.deliveredDirectSeqs.delete(target.sessionId)
       this.postedInCurrentTurn.delete(target.sessionId)
       this.reportedFailureForTurn.delete(target.sessionId)
+      this.postRateWindows.delete(`${root.id}:${target.name}`)
 
       // 3. Clean up isolated workspace (`share` worktree or `branch` clone); never touch `inherit` or transferred workspaces.
       let cleanedThis = false
@@ -1597,7 +1671,7 @@ export class SwarmService {
       }
 
       // 4. Persist permanent killed tombstone & announce on board.
-      this.updateState(root, current => ({
+      await this.updateStateDurable(root, current => ({
         ...current,
         members: patchMember(current.members, target.name, member => ({
           ...member,
@@ -1607,7 +1681,7 @@ export class SwarmService {
           wakeMode: 'working',
         })),
       }))
-      this.appendBoardPost(root, {
+      await this.appendBoardPostDurable(root, {
         author: 'system',
         authorRole: 'system',
         content: `Worker @${target.name} was permanently killed by @${isUser ? 'user' : callerName}`
@@ -1631,7 +1705,10 @@ export class SwarmService {
   }
 
   /** Sweep orphaned worktrees/clones for this session that no longer belong to any live worker. */
-  async cleanupOrphanWorkspaces(root: DshAgent): Promise<OrphanWorkspaceCleanupResult> {
+  async cleanupOrphanWorkspaces(
+    root: DshAgent,
+    options: { readonly force?: boolean } = {},
+  ): Promise<OrphanWorkspaceCleanupResult> {
     const state = this.stateOf(root.session)
     const activePaths = new Set(
       state.members
@@ -1642,6 +1719,7 @@ export class SwarmService {
       sessionId: root.id,
       baseCwd: this.cwdOf(root),
       activeWorkspacePaths: activePaths,
+      ...(options.force ? { force: true } : {}),
       ...(this.workspaceRootDir ? { workspaceRootDir: this.workspaceRootDir } : {}),
     })
   }
@@ -1654,13 +1732,21 @@ export class SwarmService {
     if (target.role === 'coordinator') {
       root.cancel?.('user', { keepInbox: true })
     } else {
+      this.interrupting.add(target.sessionId)
       this.ctx.subagents.interrupt(target.sessionId, { kind: 'user' })
     }
     return this.getView(root)
   }
 
-  /** Build the dynamic Swarm system-prompt section for coordinator or worker agents. */
-  buildPromptSection(agent: DshAgent | undefined): string {
+  /**
+   * Build the static Swarm system-prompt section (identity, playbook, board rules).
+   * Kept free of per-post dynamic state so system prompt KV-cache prefixes hit across turns;
+   * dynamic board state is served by `buildPromptContext` via `ctx.systemPrompt.context`.
+   */
+  buildPromptSection(
+    agent: DshAgent | undefined,
+    options: { readonly includeLiveContext?: boolean } = {},
+  ): string {
     if (!agent) return ''
     const root = this.rootOf(agent)
     const state = this.stateOf(root.session)
@@ -1673,8 +1759,74 @@ export class SwarmService {
 
     const selfName = this.rosterNameOf(agent)
     const selfRecord = state.members.find(m => m.name === selfName)
+    const isCoordinator = selfName === COORDINATOR_NAME
+    const workerOwner = selfRecord?.spawnedBy ?? COORDINATOR_NAME
+    const rolePlaybook = isCoordinator
+      ? [
+          '### Coordinator Playbook',
+          '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Keep your turns short so you stay responsive to the user (quick read-only lookups to plan or answer the user are fine). If the user asks for something new mid-swarm, brief a worker for it instead of doing it inline.',
+          '- **Size & split cleanly**: keep the swarm lean (usually 2–4 workers; split only along truly independent files/targets — never let two authors edit the same file). Name workers for their job using lowercase letters, digits, and hyphens starting with a letter (`parser`, `auth-fix`, `verifier` — never `agent-1`). Pair every 2–4 authors (`workspace: "share"`) with 1 read-only verifier (`workspace: "inherit"`).',
+          '- **Write complete, self-contained briefs**: a fresh worker has not seen this conversation unless `fork` is set. Every `brief` is public and must state: (1) owned files/scope, (2) what NOT to touch, (3) key context/constraints it cannot easily infer, and (4) exact done criteria — require workers to start completion posts with `@coordinator [done] <summary>` (e.g. `@coordinator [done] Updated src/parser.ts (branch ..., commit ...); tests pass.`).',
+          '- **Model & backend discipline**: leave `model` and `provider` unset on `add` unless the user explicitly asked. Only call `models` or `model` when the user asks or a member hits model/rate-limit errors (state `reason`; never `kill` and `add` just to switch models).',
+          '- **Member states**: `working` = mid-turn (messages queue for when it finishes; do not expect an immediate reply or kill it prematurely); `waiting` = idle at zero cost (hand it follow-up work via `@name`); `stopped` = unloaded (`@name` or `resume` revives it); `killed` = permanent tombstone (name cannot be reused).',
+          '- **Land isolated work BEFORE `kill`**: `workspace: "share"` creates a git worktree from `HEAD` (uncommitted edits in the parent repo are NOT copied). Require authors to `git add && git commit` inside their workspace and include their branch + commit hash in `[done]`. Before `kill`, merge each branch into the main workspace (e.g. `git merge <branch>`, or delegate multi-branch integration to an `integrator` worker on `workspace: "inherit"`) and verify tests pass. Push to a remote only if the user asks. NEVER pass `force: true` to `kill` just to bypass an unlanded-work error unless you intentionally want to discard those changes.',
+          `- **Recover failures & manage slots (cap ${state.maxLiveWorkers})**:`,
+          '  - When a worker is `stopped` or `FAILED` once, try `swarm({ action: "resume", name })` first (0 extra slots). If it fails repeatedly (`x2+`) or `resume` fails, use `swarm({ action: "replace", name, model? })` to hand off its task and isolated workspace at **0 net slots** (works even at full capacity).',
+          '  - Keep `waiting` workers if follow-up work is coming; once a `[done]` worker\'s changes are landed (or a failed worker is unneeded), free its slot with `swarm({ action: "kill", name })`, `names: [...]`, or `filter: "done" | "failed"`. Killing a worker does NOT kill helpers it added.',
+          '- **Waiting, stalls & wrap-up**:',
+          '  - To block synchronously inside your current turn for the next worker update, call `swarm_wait({ since })` (pass the highest `#seq` you have seen); it returns the new `messages` directly, so do NOT immediately call `swarm_read({ since })` again for the same range. If you are replying to the user or want to leave the chat idle, just end your turn (worker `@coordinator` posts will wake you).',
+          '  - If a `Stall Warning` appears or every worker is `waiting` while the goal is unfinished, unblock it immediately: route unaddressed results, re-ping unanswered mentions, `resume`/`replace` failed workers, or assign the next step.',
+          '  - Before giving the final answer to the user, post one line `[done] <summary>` (with NO `@`) on the board.',
+        ]
+      : [
+          '### Worker Playbook',
+          '- **Stay in your lane**: own only what your brief assigns and never touch files owned by other workers.',
+          '- **Verify with evidence**: if you are a verifier, read the actual diffs/files and run tests/commands — never approve from another worker\'s summary alone. Report issues directly to the author by `@name` with exact `file:line` and repro steps (do NOT edit their files and do NOT CC `@coordinator` unless blocked); post `@coordinator [done] ...` once verified.',
+          `- **Doorbell addressing & \`[done]\` format**: \`@<name>\` is a wakeup doorbell, never a CC (every \`@mention\` wakes that agent and costs a turn). On peer handoffs (\`author <-> verifier\`), \`@mention\` only the next peer; tag \`@${workerOwner}\` when your final deliverable is ready, on a blocker/decision, or when no next peer exists. Start completion posts with \`[done]\` immediately after \`@mention\` (exact format: \`@${workerOwner} [done] <summary>\` — NEVER put \`[done]\` at the end).`,
+          '- **Commit & end your turn cleanly**: if you are in a `share`/`branch` workspace, `git add && git commit` your changes and include the branch name + commit hash in your `[done]` post (push to a remote only if asked). After posting your handoff or `[done]` via `swarm_post`, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait` (calling `swarm_wait` keeps you marked `working` in DSH; ending your turn puts you in `waiting` cleanly so future `@mentions` wake you).',
+          '- **Helpers**: do NOT spawn sub-helpers unless your brief explicitly requests it or your slice genuinely requires parallel sub-tasks. If you do spawn helpers, you may manage (`model`/`resume`/`replace`/`kill`) only helpers you added.',
+        ]
+
+    const lines = [
+      '## Active Swarm Mode',
+      `Your roster name is \`@${selfName}\` (role: ${isCoordinator ? 'coordinator' : 'worker'}).`,
+      ...(selfRecord?.spawnedBy ? [`You were spawned by \`@${selfRecord.spawnedBy}\`. Report final deliverables and blockers to \`@${selfRecord.spawnedBy}\` on the board.`] : []),
+      ...(selfRecord?.workspaceMode && selfRecord.workspaceMode !== 'inherit'
+        ? [`Your isolated workspace (${selfRecord.workspaceMode}) is at \`${selfRecord.workspacePath}\` on branch \`${selfRecord.gitBranch ?? 'HEAD'}\`.`]
+        : []),
+      '',
+      ...rolePlaybook,
+      '',
+      '### Shared Message Board Rules',
+      '- Use `swarm_post` to post updates, questions, handoffs, or `[done]` reports to the public board.',
+      '- `@<name>` is a wakeup doorbell, never a CC (supports exact names, shard prefixes like `@coder` for `coder-1..k`, and `@all` strictly for swarm-wide rules/decisions — never for routine status).',
+      '- Cite earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or paraphrase another member\'s full report into a new post.',
+      '- Use `swarm_read({ since, limit, seqs })` to read full untruncated board history (`since: 0` from the start, or `seqs: [4]` for a specific post).',
+      '- Never poll `swarm({ action: "status" })` in a loop. Coordinator may wait with `swarm_wait({ since })` (returns new posts directly); workers should post via `swarm_post` and end their turn.',
+    ]
+
+    if (options.includeLiveContext) {
+      const live = this.buildPromptContext(agent)
+      if (live) lines.push('', live)
+    }
+
+    return lines.join('\n')
+  }
+
+  /**
+   * Build the dynamic per-step Swarm context snapshot (title, board head, unread count,
+   * capacity, stall warning, live roster, and recent posts) for `ctx.systemPrompt.context`.
+   */
+  buildPromptContext(agent: DshAgent | undefined): string {
+    if (!agent) return ''
+    const root = this.rootOf(agent)
+    const state = this.stateOf(root.session)
+    if (!state.active) return ''
+
+    const selfName = this.rosterNameOf(agent)
+    const selfRecord = state.members.find(m => m.name === selfName)
     const activeMembers = state.members.filter(m => !m.killed)
-    const head = state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0
+    const head = headSeqOf(state)
     const selfReadSeq = selfRecord?.lastReadSeq ?? 0
     const selfUnread = state.posts.filter(p => p.seq > selfReadSeq).length
 
@@ -1689,6 +1841,8 @@ export class SwarmService {
       state: this.computeMemberState(m),
       ...(m.phase ? { phase: m.phase } : {}),
       ...(m.lastReadSeq !== undefined ? { lastReadSeq: m.lastReadSeq } : {}),
+      ...(m.waitSince !== undefined ? { waitSince: m.waitSince } : {}),
+      ...(m.wakeMode ? { wakeMode: m.wakeMode } : {}),
     }))
     const stallWarning = this.computeStallWarning(state, liveMemberSummaries)
 
@@ -1729,55 +1883,13 @@ export class SwarmService {
         : '')
 
     const isCoordinator = selfName === COORDINATOR_NAME
-    const workerOwner = selfRecord?.spawnedBy ?? COORDINATOR_NAME
-    const rolePlaybook = isCoordinator
-      ? [
-          '### Coordinator Playbook',
-          '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Keep your turns short so you stay responsive to the user (quick read-only lookups to plan or answer the user are fine). If the user asks for something new mid-swarm, brief a worker for it instead of doing it inline.',
-          '- **Size & split cleanly**: keep the swarm lean (usually 2–4 workers; split only along truly independent files/targets — never let two authors edit the same file). Name workers for their job using lowercase letters, digits, and hyphens starting with a letter (`parser`, `auth-fix`, `verifier` — never `agent-1`). Pair every 2–4 authors (`workspace: "share"`) with 1 read-only verifier (`workspace: "inherit"`).',
-          '- **Write complete, self-contained briefs**: a fresh worker has not seen this conversation unless `fork` is set. Every `brief` is public and must state: (1) owned files/scope, (2) what NOT to touch, (3) key context/constraints it cannot easily infer, and (4) exact done criteria — require workers to start completion posts with `@coordinator [done] <summary>` (e.g. `@coordinator [done] Updated src/parser.ts (branch ..., commit ...); tests pass.`).',
-          '- **Model & backend discipline**: leave `model` and `provider` unset on `add` unless the user explicitly asked. Only call `models` or `model` when the user asks or a member hits model/rate-limit errors (state `reason`; never `kill` and `add` just to switch models).',
-          '- **Member states**: `working` = mid-turn (messages queue for when it finishes; do not expect an immediate reply or kill it prematurely); `waiting` = idle at zero cost (hand it follow-up work via `@name`); `stopped` = unloaded (`@name` or `resume` revives it); `killed` = permanent tombstone (name cannot be reused).',
-          '- **Land isolated work BEFORE `kill`**: `workspace: "share"` creates a git worktree from `HEAD` (uncommitted edits in the parent repo are NOT copied). Require authors to `git add && git commit` inside their workspace and include their branch + commit hash in `[done]`. Before `kill`, merge each branch into the main workspace (e.g. `git merge <branch>`, or delegate multi-branch integration to an `integrator` worker on `workspace: "inherit"`) and verify tests pass. Push to a remote only if the user asks. NEVER pass `force: true` to `kill` just to bypass an unlanded-work error unless you intentionally want to discard those changes.',
-          `- **Recover failures & manage slots (cap ${state.maxLiveWorkers})**:`,
-          '  - When a worker is `stopped` or `FAILED` once, try `swarm({ action: "resume", name })` first (0 extra slots). If it fails repeatedly (`x2+`) or `resume` fails, use `swarm({ action: "replace", name, model? })` to hand off its task and isolated workspace at **0 net slots** (works even at full capacity).',
-          '  - Keep `waiting` workers if follow-up work is coming; once a `[done]` worker\'s changes are landed (or a failed worker is unneeded), free its slot with `swarm({ action: "kill", name })`, `names: [...]`, or `filter: "done" | "failed"`. Killing a worker does NOT kill helpers it added.',
-          '- **Waiting, stalls & wrap-up**:',
-          '  - To block synchronously inside your current turn for the next worker update, call `swarm_wait({ since })` (pass the highest `#seq` you have seen); it returns the new `messages` directly, so do NOT immediately call `swarm_read({ since })` again for the same range. If you are replying to the user or want to leave the chat idle, just end your turn (worker `@coordinator` posts will wake you).',
-          '  - If a `Stall Warning` appears or every worker is `waiting` while the goal is unfinished, unblock it immediately: route unaddressed results, re-ping unanswered mentions, `resume`/`replace` failed workers, or assign the next step.',
-          '  - Before giving the final answer to the user, post one line `[done] <summary>` (with NO `@`) on the board.',
-        ]
-      : [
-          '### Worker Playbook',
-          '- **Stay in your lane**: own only what your brief assigns and never touch files owned by other workers.',
-          '- **Verify with evidence**: if you are a verifier, read the actual diffs/files and run tests/commands — never approve from another worker\'s summary alone. Report issues directly to the author by `@name` with exact `file:line` and repro steps (do NOT edit their files and do NOT CC `@coordinator` unless blocked); post `@coordinator [done] ...` once verified.',
-          `- **Doorbell addressing & \`[done]\` format**: \`@<name>\` is a wakeup doorbell, never a CC (every \`@mention\` wakes that agent and costs a turn). On peer handoffs (\`author <-> verifier\`), \`@mention\` only the next peer; tag \`@${workerOwner}\` when your final deliverable is ready, on a blocker/decision, or when no next peer exists. Start completion posts with \`[done]\` immediately after \`@mention\` (exact format: \`@${workerOwner} [done] <summary>\` — NEVER put \`[done]\` at the end).`,
-          '- **Commit & end your turn cleanly**: if you are in a `share`/`branch` workspace, `git add && git commit` your changes and include the branch name + commit hash in your `[done]` post (push to a remote only if asked). After posting your handoff or `[done]` via `swarm_post`, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait` (calling `swarm_wait` keeps you marked `working` in DSH; ending your turn puts you in `waiting` cleanly so future `@mentions` wake you).',
-          '- **Helpers**: do NOT spawn sub-helpers unless your brief explicitly requests it or your slice genuinely requires parallel sub-tasks. If you do spawn helpers, you may manage (`model`/`resume`/`replace`/`kill`) only helpers you added.',
-        ]
-
-    // Place static identity + playbook + board rules BEFORE dynamic state/roster/posts
-    // so prefix KV-caching hits across turns (especially important for DeepSeek models).
     const lines = [
-      `## Active Swarm: "${state.title}"`,
-      `Your roster name is \`@${selfName}\` (role: ${isCoordinator ? 'coordinator' : 'worker'}).`,
-      ...(selfRecord?.spawnedBy ? [`You were spawned by \`@${selfRecord.spawnedBy}\`. Report final deliverables and blockers to \`@${selfRecord.spawnedBy}\` on the board.`] : []),
-      ...(selfRecord?.workspaceMode && selfRecord.workspaceMode !== 'inherit'
-        ? [`Your isolated workspace (${selfRecord.workspaceMode}) is at \`${selfRecord.workspacePath}\` on branch \`${selfRecord.gitBranch ?? 'HEAD'}\`.`]
-        : []),
-      '',
-      ...rolePlaybook,
-      '',
-      '### Shared Message Board Rules',
-      '- Use `swarm_post` to post updates, questions, handoffs, or `[done]` reports to the public board.',
-      '- `@<name>` is a wakeup doorbell, never a CC (supports exact names, shard prefixes like `@coder` for `coder-1..k`, and `@all` strictly for swarm-wide rules/decisions — never for routine status).',
-      '- Cite earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or paraphrase another member\'s full report into a new post.',
-      '- Use `swarm_read({ since, limit, seqs })` to read full untruncated board history (`since: 0` from the start, or `seqs: [4]` for a specific post).',
-      '- Never poll `swarm({ action: "status" })` in a loop. Coordinator may wait with `swarm_wait({ since })` (returns new posts directly); workers should post via `swarm_post` and end their turn.',
-      '',
-      '### Live Swarm State',
+      `### Live Swarm State ("${state.title}")`,
       `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
       capacityLine,
+      ...(!this.store.isDurable
+        ? [`**Storage Warning**: durable storage unavailable${this.store.lastError ? ` (${this.store.lastError})` : ''}; board state is in-memory only.`]
+        : []),
       ...(isCoordinator && stallWarning ? [`**Stall Warning**: ${stallWarning}`] : []),
       '',
       '### Swarm Roster',
@@ -1795,7 +1907,7 @@ export class SwarmService {
 
   private async buildFullView(root: DshAgent, includeModels: boolean): Promise<SwarmView> {
     const state = this.stateOf(root.session)
-    const head = state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0
+    const head = headSeqOf(state)
 
     // Pre-compute post counts & last post seq per author.
     const postStats = new Map<string, { count: number; lastSeq: number }>()
@@ -1864,6 +1976,7 @@ export class SwarmService {
       totalPosts: state.posts.length,
       etag,
       ...(stallWarning ? { stallWarning } : {}),
+      ...(!this.store.isDurable ? { durable: false, ...(this.store.lastError ? { persistenceError: this.store.lastError } : {}) } : {}),
       members,
       posts: state.posts,
       ...(availableModels ? { availableModels } : {}),
@@ -1879,20 +1992,22 @@ export class SwarmService {
     const memberSig = members
       .map(m => `${m.name}:${m.state}:${m.phase ?? ''}:${m.doneSeq ?? ''}:${m.failureCount ?? 0}:${m.lastError ?? ''}:${m.modelLabel}:${m.lastReadSeq ?? 0}:${m.waitSince ?? ''}:${m.wakeMode ?? ''}`)
       .join('|')
-    const raw = `${state.active ? 1 : 0}|${state.title}|${state.maxLiveWorkers}|${head}|${state.posts.length}|${stallWarning ?? ''}|${memberSig}`
+    const raw = `${state.active ? 1 : 0}|${this.store.isDurable ? 1 : 0}|${state.title}|${state.maxLiveWorkers}|${head}|${state.posts.length}|${stallWarning ?? ''}|${memberSig}`
     return createHash('sha256').update(raw).digest('hex').slice(0, 32)
   }
 
   /** Lightweight stall detector (cheap monitor equivalent without an extra LLM worker). */
   private computeStallWarning(
     state: SwarmStateSnapshot,
-    members: readonly Pick<SwarmMemberView, 'name' | 'role' | 'state' | 'phase' | 'lastReadSeq'>[],
+    members: readonly Pick<SwarmMemberView, 'name' | 'role' | 'state' | 'phase' | 'lastReadSeq' | 'waitSince' | 'wakeMode'>[],
   ): string | undefined {
     if (!state.active || state.posts.length === 0) return undefined
     const liveMembers = members.filter(m => m.state !== 'killed')
     const liveWorkers = liveMembers.filter(m => m.role === 'worker')
     if (liveWorkers.length === 0) return undefined
-    if (liveMembers.some(m => m.state === 'working')) return undefined
+    const isActivelyWorking = (m: Pick<SwarmMemberView, 'state' | 'waitSince' | 'wakeMode'>): boolean =>
+      m.state === 'working' && !(m.waitSince !== undefined && m.wakeMode && m.wakeMode !== 'working')
+    if (liveMembers.some(isActivelyWorking)) return undefined
 
     const failedWorkers = liveWorkers.filter(m => m.phase === 'failed')
     if (failedWorkers.length > 0) {
@@ -1950,7 +2065,7 @@ export class SwarmService {
 
     const state = this.stateOf(root.session)
     const activeNames = state.members.filter(m => !m.killed).map(m => m.name)
-    const head = state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : post.seq
+    const head = Math.max(headSeqOf(state), post.seq)
 
     for (const waiter of [...bucket]) {
       if (post.seq <= waiter.since) continue
@@ -2049,6 +2164,7 @@ export class SwarmService {
     const prev = this.postRateWindows.get(key) ?? []
     const recent = prev.filter(ts => ts > cutoff)
     if (recent.length >= this.rateLimitPerMinute) {
+      this.postRateWindows.set(key, recent)
       throw new Error(
         `Board rate limit exceeded for @${authorName} (${this.rateLimitPerMinute} posts/min). `
         + 'Wait briefly or batch your updates into a single `swarm_post`.',
@@ -2056,6 +2172,35 @@ export class SwarmService {
     }
     recent.push(now)
     this.postRateWindows.set(key, recent)
+    // Opportunistically prune expired buckets so inactive sessions do not leak memory.
+    if (this.postRateWindows.size > 64) {
+      for (const [k, list] of this.postRateWindows) {
+        if (list.every(ts => ts <= cutoff)) this.postRateWindows.delete(k)
+      }
+    }
+  }
+
+  private createBoardPost(
+    root: DshAgent,
+    input: {
+      readonly author: string
+      readonly authorRole: SwarmBoardPost['authorRole']
+      readonly content: string
+      readonly mentions: readonly string[]
+      readonly kind: SwarmPostKind
+    },
+  ): SwarmBoardPost {
+    const state = this.stateOf(root.session)
+    return {
+      id: `post-${state.nextPostSeq}-${randomBytes(3).toString('hex')}`,
+      seq: state.nextPostSeq,
+      author: input.author,
+      authorRole: input.authorRole,
+      content: input.content,
+      mentions: [...input.mentions],
+      kind: input.kind,
+      timestamp: Date.now(),
+    }
   }
 
   private appendBoardPost(
@@ -2068,19 +2213,38 @@ export class SwarmService {
       readonly kind: SwarmPostKind
     },
   ): SwarmBoardPost {
-    const state = this.stateOf(root.session)
-    const post: SwarmBoardPost = {
-      id: `post-${state.nextPostSeq}-${randomBytes(3).toString('hex')}`,
-      seq: state.nextPostSeq,
-      author: input.author,
-      authorRole: input.authorRole,
-      content: input.content,
-      mentions: [...input.mentions],
-      kind: input.kind,
-      timestamp: Date.now(),
-    }
-    this.updateState(root, current => withPost(current, post))
+    const post = this.createBoardPost(root, input)
+    this.updateState(root, current => withPost(current, post, this.maxBoardPosts))
     return post
+  }
+
+  private async appendBoardPostDurable(
+    root: DshAgent,
+    input: {
+      readonly author: string
+      readonly authorRole: SwarmBoardPost['authorRole']
+      readonly content: string
+      readonly mentions: readonly string[]
+      readonly kind: SwarmPostKind
+    },
+  ): Promise<SwarmBoardPost> {
+    const post = this.createBoardPost(root, input)
+    await this.updateStateDurable(root, current => withPost(current, post, this.maxBoardPosts))
+    return post
+  }
+
+  private async registerShareWritableRoot(childSessionId: string, baseCwd: string): Promise<void> {
+    const policy = this.ctx.get<DshSandboxPolicy>('sandboxPolicy')
+    if (!policy || typeof policy.registerWritableRoot !== 'function') return
+    const childAgent = this.ctx.agents.get(childSessionId)
+    if (!childAgent) return
+    const repoRoot = await findGitRepoRoot(baseCwd)
+    if (!repoRoot) return
+    try {
+      policy.registerWritableRoot(childAgent.session, repoRoot)
+    } catch {
+      // Best-effort: host sandbox policy may reject registration on unsupported platforms.
+    }
   }
 
   private cwdOf(agent: DshAgent): string {
@@ -2208,20 +2372,37 @@ export class SwarmService {
       if (this.activations.get(activation.childId) === activation) {
         this.activations.delete(activation.childId)
       }
-      if (isAbnormalStopReason(res?.stopReason)) {
-        void this.handleWorkerFailure(
-          root,
-          workerName,
-          res.stopReason,
-          `Worker stopped abnormally (${res.stopReason}).`,
-        ).catch(() => undefined)
+      const kind = classifyStopReason(res?.stopReason)
+      if (kind === 'normal') return
+      if (kind === 'aborted') {
+        if (this.interrupting.delete(activation.childId)) return
+        const member = this.stateOf(root.session).members.find(m => m.sessionId === activation.childId)
+        if (!member || member.killed || member.workspaceTransferred) return
+        this.recordMemberIdle(root, workerName, res.stopReason)
+        return
       }
+      const diagnostic = res?.diagnostic?.trim()
+      const detail = diagnostic || (
+        kind === 'refusal'
+          ? 'Worker declined the assigned task (refusal).'
+          : kind === 'max-tokens'
+            ? 'Worker hit its token limit (max-tokens).'
+            : `Worker stopped abnormally (${res.stopReason}).`
+      )
+      void this.handleWorkerFailure(
+        root,
+        workerName,
+        res.stopReason,
+        detail,
+        kind,
+      ).catch(() => undefined)
     }, (err) => {
       if (this.activations.get(activation.childId) === activation) {
         this.activations.delete(activation.childId)
       }
+      if (this.interrupting.delete(activation.childId)) return
       const message = err instanceof Error ? err.message : String(err)
-      void this.handleWorkerFailure(root, workerName, 'error', message).catch(() => undefined)
+      void this.handleWorkerFailure(root, workerName, 'error', message, 'error').catch(() => undefined)
     })
   }
 
@@ -2305,6 +2486,7 @@ export class SwarmService {
     workerName: string,
     stopReason: string,
     errorMessage: string,
+    kind: Exclude<ClassifiedStopReason, 'normal' | 'aborted'> = 'error',
   ): Promise<void> {
     const state = this.stateOf(root.session)
     if (!state.active) return
@@ -2315,9 +2497,13 @@ export class SwarmService {
       const existingGeneric = !member.lastError
         || member.lastError.startsWith('Worker ended with stopReason=')
         || member.lastError.startsWith('Worker stopped abnormally')
+        || member.lastError.startsWith('Worker hit its token limit')
+        || member.lastError.startsWith('Worker declined')
       const incomingSpecific = clipped !== ''
         && !clipped.startsWith('Worker ended with stopReason=')
         && !clipped.startsWith('Worker stopped abnormally')
+        && !clipped.startsWith('Worker hit its token limit')
+        && !clipped.startsWith('Worker declined')
       if (existingGeneric && incomingSpecific) {
         this.updateState(root, current => ({
           ...current,
@@ -2335,11 +2521,19 @@ export class SwarmService {
     const owner = state.members.find(m => m.name === ownerName && !m.killed)
     const mentions = owner ? [owner.name] : []
     const clipped = errorMessage.trim().slice(0, 300)
-    const recoveryHint = updatedFailureCount >= 2
-      ? `Repeated failures (${updatedFailureCount}x) — prefer \`swarm({ action: "replace", name: "${workerName}" })\` (0 net slots, preserves workspace; optionally switch \`model\`) instead of retrying \`resume\`, or \`swarm({ action: "kill", name: "${workerName}" })\` if unneeded.`
-      : `Try \`swarm({ action: "resume", name: "${workerName}" })\` first (0 extra slots), use \`swarm({ action: "replace", name: "${workerName}" })\` to hand off to a fresh worker (0 net slots, preserves workspace), or \`swarm({ action: "kill", name: "${workerName}" })\` to free the slot.`
-    const alertContent =
-      `@${owner?.name ?? COORDINATOR_NAME} Worker @${workerName} stopped abnormally (${stopReason}): ${clipped}. ${recoveryHint}`
+    const recoveryHint = kind === 'max-tokens'
+      ? `Context/token ceiling reached — prefer \`swarm({ action: "replace", name: "${workerName}" })\` (0 net slots, preserves workspace, fresh context) with a narrower brief instead of retrying \`resume\`.`
+      : kind === 'refusal'
+        ? `Worker declined the request — adjust the brief or switch models via \`swarm({ action: "replace", name: "${workerName}", model?: "..." })\` or \`swarm({ action: "kill", name: "${workerName}" })\`.`
+        : updatedFailureCount >= 2
+          ? `Repeated failures (${updatedFailureCount}x) — prefer \`swarm({ action: "replace", name: "${workerName}" })\` (0 net slots, preserves workspace; optionally switch \`model\`) instead of retrying \`resume\`, or \`swarm({ action: "kill", name: "${workerName}" })\` if unneeded.`
+          : `Try \`swarm({ action: "resume", name: "${workerName}" })\` first (0 extra slots), use \`swarm({ action: "replace", name: "${workerName}" })\` to hand off to a fresh worker (0 net slots, preserves workspace), or \`swarm({ action: "kill", name: "${workerName}" })\` to free the slot.`
+    const headline = kind === 'refusal'
+      ? `Worker @${workerName} declined the task (${stopReason}): ${clipped}.`
+      : kind === 'max-tokens'
+        ? `Worker @${workerName} hit its token limit (${stopReason}): ${clipped}.`
+        : `Worker @${workerName} stopped abnormally (${stopReason}): ${clipped}.`
+    const alertContent = `@${owner?.name ?? COORDINATOR_NAME} ${headline} ${recoveryHint}`
 
     const post = this.appendBoardPost(root, {
       author: 'system',
@@ -2408,11 +2602,21 @@ export class SwarmService {
       const member = state.members.find(m => m.sessionId === info.id && !m.killed)
       if (!member) continue
 
-      if (isAbnormalStopReason(info.stopReason)) {
-        const errDetail = text
-          ? `${info.stopReason}: ${text.slice(0, 220)}`
-          : `Worker ended with stopReason="${info.stopReason}" without reporting on the board`
-        await this.handleWorkerFailure(agent, member.name, info.stopReason, errDetail)
+      const stopKind = classifyStopReason(info.stopReason)
+      if (stopKind === 'aborted') {
+        if (this.interrupting.delete(info.id) || member.killed || member.workspaceTransferred) {
+          return
+        }
+        this.recordMemberIdle(agent, member.name, info.stopReason || 'aborted')
+        return
+      }
+      if (stopKind !== 'normal') {
+        const diagnostic = info.diagnostic?.trim()
+        const errDetail = diagnostic
+          || (text
+            ? `${info.stopReason}: ${text.slice(0, 220)}`
+            : `Worker ended with stopReason="${info.stopReason}" without reporting on the board`)
+        await this.handleWorkerFailure(agent, member.name, info.stopReason, errDetail, stopKind)
         return
       }
 

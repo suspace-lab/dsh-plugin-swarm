@@ -1,6 +1,8 @@
 import React, { memo, useCallback, useLayoutEffect, useRef, useState } from 'react'
 import type { SwarmBoardPost } from '../shared/types.ts'
+import { fallbackTranslate, type SwarmLocaleKey, type SwarmTranslate } from './locales.ts'
 import { Avatar, Icon, cx, formatFull, formatRelative } from './ui.tsx'
+import { useNow } from './useSwarmState.ts'
 
 export interface BoardFeedProps {
   readonly posts: readonly SwarmBoardPost[]
@@ -9,12 +11,12 @@ export interface BoardFeedProps {
   readonly onLoadEarlier: () => void
   readonly query: string
   readonly filterKey: string
-  readonly now: number
   readonly onMentionClick: (name: string) => void
   readonly onSeqClick?: (seq: number) => void
   readonly highlightSeq?: number | null
   readonly unreadAfterSeq?: number
   readonly emptyHint: React.ReactNode
+  readonly t?: SwarmTranslate
 }
 
 const GROUP_WINDOW_MS = 5 * 60_000
@@ -38,6 +40,7 @@ function renderContent(
   content: string,
   query: string,
   onMention: (name: string) => void,
+  t: SwarmTranslate,
   onSeq?: (seq: number) => void,
 ): React.ReactNode {
   const nodes: React.ReactNode[] = []
@@ -64,7 +67,7 @@ function renderContent(
           type="button"
           className="sw-mention"
           onClick={() => { if (name !== 'all') onMention(name) }}
-          title={name === 'all' ? 'Everyone' : `Filter by @${name}`}
+          title={name === 'all' ? t('post.everyone') : t('post.filterBy', { name })}
         >
           {highlight(token, query, `m-${tokenIdx}`)}
         </button>,
@@ -77,7 +80,7 @@ function renderContent(
           type="button"
           className="sw-seq-ref"
           onClick={() => { onSeq?.(seq) }}
-          title={`Jump to #${seq}`}
+          title={t('post.jumpToSeq', { seq })}
         >
           {highlight(token, query, `s-${tokenIdx}`)}
         </button>,
@@ -96,24 +99,37 @@ function renderContent(
   return nodes.length > 0 ? nodes : highlight(content, query, '0')
 }
 
+/** Leaf timestamp component so periodic relative-time ticks do not bust `PostItem` memoization. */
+const RelativeTime = memo(function RelativeTime({
+  ts,
+  t,
+}: {
+  readonly ts: number
+  readonly t: SwarmTranslate
+}): React.ReactElement {
+  const now = useNow()
+  return <>{formatRelative(ts, now, t('time.now'))}</>
+})
+
 interface PostItemProps {
   readonly post: SwarmBoardPost
   readonly continued: boolean
   readonly flashed: boolean
   readonly query: string
-  readonly now: number
   readonly onMention: (name: string) => void
   readonly onSeq?: (seq: number) => void
+  readonly t: SwarmTranslate
 }
 
-const EVENT_LABEL: Record<string, string> = {
-  system: 'System',
-  'model-switch': 'Model',
-  kill: 'Killed',
+const EVENT_LABEL_KEY: Record<string, SwarmLocaleKey> = {
+  system: 'event.system',
+  'model-switch': 'event.modelSwitch',
+  kill: 'event.kill',
 }
 
-const PostItem = memo(function PostItem({ post, continued, flashed, query, now, onMention, onSeq }: PostItemProps): React.ReactElement {
+const PostItem = memo(function PostItem({ post, continued, flashed, query, onMention, onSeq, t }: PostItemProps): React.ReactElement {
   if (EVENT_KINDS.has(post.kind)) {
+    const labelKey = EVENT_LABEL_KEY[post.kind]
     return (
       <div
         className={cx('sw-event', flashed && 'is-flash')}
@@ -123,9 +139,9 @@ const PostItem = memo(function PostItem({ post, continued, flashed, query, now, 
       >
         <span className="sw-event-line" />
         <span className="sw-event-body">
-          <span className="sw-event-tag">{EVENT_LABEL[post.kind] ?? post.kind}</span>
-          <span className="sw-event-text">{renderContent(post.content, query, onMention, onSeq)}</span>
-          <span className="sw-event-time">{formatRelative(post.timestamp, now)}</span>
+          <span className="sw-event-tag">{labelKey ? t(labelKey) : post.kind}</span>
+          <span className="sw-event-text">{renderContent(post.content, query, onMention, t, onSeq)}</span>
+          <span className="sw-event-time"><RelativeTime ts={post.timestamp} t={t} /></span>
         </span>
         <span className="sw-event-line" />
       </div>
@@ -141,24 +157,24 @@ const PostItem = memo(function PostItem({ post, continued, flashed, query, now, 
     >
       <div className="sw-post-gutter">
         {continued
-          ? <span className="sw-post-hover-time">{formatRelative(post.timestamp, now)}</span>
+          ? <span className="sw-post-hover-time"><RelativeTime ts={post.timestamp} t={t} /></span>
           : <Avatar name={post.author} role={post.authorRole} size={26} />}
       </div>
       <div className="sw-post-main">
         {!continued && (
           <header className="sw-post-head">
             <span className="sw-post-author" data-role={post.authorRole}>
-              {post.authorRole === 'user' ? 'You' : post.author}
+              {post.authorRole === 'user' ? t('post.you') : post.author}
             </span>
-            {post.kind === 'brief' && <span className="sw-tag sw-tag-accent">brief</span>}
+            {post.kind === 'brief' && <span className="sw-tag sw-tag-accent">{t('post.brief')}</span>}
             <time className="sw-post-time" dateTime={new Date(post.timestamp).toISOString()} title={formatFull(post.timestamp)}>
-              {formatRelative(post.timestamp, now)}
+              <RelativeTime ts={post.timestamp} t={t} />
             </time>
             <span className="sw-post-seq">#{post.seq}</span>
           </header>
         )}
         <div className={cx('sw-post-body', post.kind === 'brief' && 'sw-post-brief')}>
-          {renderContent(post.content, query, onMention, onSeq)}
+          {renderContent(post.content, query, onMention, t, onSeq)}
         </div>
       </div>
     </article>
@@ -173,12 +189,12 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
     onLoadEarlier,
     query,
     filterKey,
-    now,
     onMentionClick,
     onSeqClick,
     highlightSeq,
     unreadAfterSeq,
     emptyHint,
+    t = fallbackTranslate,
   } = props
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const atBottomRef = useRef(true)
@@ -210,14 +226,11 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
     if (!el) return
 
     if (prev.key !== filterKey || prev.len === 0) {
-      // New filter / first paint → jump to latest.
       el.scrollTop = el.scrollHeight
       atBottomRef.current = true
       setUnseen(0)
-      // Re-pin after sibling layout (e.g. a restored multi-line draft) settles.
       requestAnimationFrame(() => { if (atBottomRef.current) el.scrollTop = el.scrollHeight })
     } else if (first !== undefined && prev.first !== undefined && first < prev.first && last === prev.last) {
-      // Older history prepended → keep the viewport anchored.
       el.scrollTop += el.scrollHeight - prev.height
     } else if (last !== undefined && last !== prev.last) {
       const added = posts.filter(p => p.seq > (prev.last ?? -1)).length
@@ -230,7 +243,6 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
     prevRef.current = { first, last, len: posts.length, height: el.scrollHeight, key: filterKey }
   }, [posts, filterKey])
 
-  // Scroll to a targeted `#seq` post when jumped to via a sequence reference pill.
   useLayoutEffect(() => {
     if (!highlightSeq || !scrollRef.current) return
     const target = scrollRef.current.querySelector<HTMLElement>(`[data-seq="${highlightSeq}"]`)
@@ -239,8 +251,6 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
     target.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }, [highlightSeq, posts])
 
-  // Stay pinned to the latest message when the feed's viewport shrinks or grows
-  // (e.g. the composer auto-grows while typing a multi-line message).
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
@@ -257,11 +267,11 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
 
   return (
     <div className="sw-feed-wrap">
-      <div className="sw-feed" ref={scrollRef} onScroll={onScroll}>
+      <div className="sw-feed" ref={scrollRef} onScroll={onScroll} role="region" aria-label={t('board.feed')} tabIndex={0}>
         {hasEarlier && (
           <div className="sw-feed-earlier">
             <button type="button" className="sw-link-btn" disabled={loadingEarlier} onClick={onLoadEarlier}>
-              {loadingEarlier ? 'Loading…' : 'Load earlier messages'}
+              {loadingEarlier ? t('board.loadingEarlier') : t('board.loadEarlier')}
             </button>
           </div>
         )}
@@ -280,9 +290,9 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
             return (
               <React.Fragment key={post.id}>
                 {showDivider && (
-                  <div className="sw-unread-divider" role="separator" aria-label="Unread messages">
+                  <div className="sw-unread-divider" role="separator" aria-label={t('board.unreadSeparator')}>
                     <span className="sw-unread-divider-line" />
-                    <span className="sw-unread-divider-label">New</span>
+                    <span className="sw-unread-divider-label">{t('board.new')}</span>
                     <span className="sw-unread-divider-line" />
                   </div>
                 )}
@@ -291,19 +301,22 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
                   continued={continued}
                   flashed={highlightSeq === post.seq}
                   query={query}
-                  now={now}
                   onMention={onMentionClick}
                   onSeq={onSeqClick}
+                  t={t}
                 />
               </React.Fragment>
             )
           })
         )}
       </div>
+      <span className="sw-sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {unseen > 0 ? t('board.jumpNew', { count: unseen }) : ''}
+      </span>
       {unseen > 0 && (
         <button type="button" className="sw-jump" onClick={() => { scrollToBottom(true) }}>
           <Icon.ArrowDown size={12} />
-          {unseen} new
+          {t('board.jumpNew', { count: unseen })}
         </button>
       )}
     </div>

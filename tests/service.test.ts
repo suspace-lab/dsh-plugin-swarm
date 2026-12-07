@@ -32,11 +32,13 @@ async function initTempGitRepo(): Promise<string> {
 
 function createMockHost(options: {
   supportSubagentSelectModel?: boolean
+  supportPromptContext?: boolean
   maxActiveSubagents?: number
   cwd?: string
 } = {}) {
   const agents = new Map<string, DshAgent>()
   const tools = new Map<string, DshToolDefinition>()
+  const toolWhens = new Map<string, ((ctx: { readonly agent?: DshAgent }) => boolean | Promise<boolean>) | undefined>()
   const commands = new Map<string, DshCommandRegistration>()
   const routes = new Map<string, (req: Request) => Promise<Response>>()
   const listeners = new Map<string, Array<(...args: any[]) => unknown>>()
@@ -46,11 +48,15 @@ function createMockHost(options: {
   const steered: Array<{ id: string; message: unknown }> = []
   const failSendMessageTargets = new Set<string>()
   const activationControls = new Map<string, {
-    resolve: (res: { stopReason: string }) => void
+    resolve: (res: { stopReason: string; diagnostic?: string }) => void
     reject: (err: Error) => void
   }>()
   const provided = new Map<string, unknown>()
   let promptSectionFn: ((ctx: { agent?: DshAgent }) => string) | undefined
+  let promptSectionInterpolate: boolean | undefined
+  let promptContextFn: ((ctx: { agent?: DshAgent }) => string) | undefined
+  let promptContextInterpolate: boolean | undefined
+  const activationSpecs: Array<{ maxDepth?: number }> = []
 
   // In-memory stand-in for `ctx.storageDomain` (records survive across `apply` calls).
   const domainRecords = new Map<string, unknown>()
@@ -113,14 +119,15 @@ function createMockHost(options: {
       rootOf: () => root,
       namesOf: agent => ({ self: agent.id === root.id ? 'lead' : agent.id }),
       async startActivation(spec): Promise<DshSubagentActivation> {
+        activationSpecs.push({ maxDepth: spec.maxDepth })
         const childId = `child-${++childCounter}-${spec.name ?? 'worker'}`
         const initialModel = spec.agentOptions?.provider && spec.agentOptions?.model
           ? { provider: spec.agentOptions.provider, model: spec.agentOptions.model }
           : { provider: 'deepseek', model: 'deepseek-chat' }
         makeAgent(childId, 'idle', initialModel)
-        let resolveResult!: (res: { stopReason: string }) => void
+        let resolveResult!: (res: { stopReason: string; diagnostic?: string }) => void
         let rejectResult!: (err: Error) => void
-        const result = new Promise<{ stopReason: string }>((resolve, reject) => {
+        const result = new Promise<{ stopReason: string; diagnostic?: string }>((resolve, reject) => {
           resolveResult = resolve
           rejectResult = reject
         })
@@ -155,16 +162,29 @@ function createMockHost(options: {
       } : {}),
     },
     tools: {
-      register(tool) {
+      register(tool, regOptions) {
         tools.set(tool.name, tool)
-        return () => { tools.delete(tool.name) }
+        toolWhens.set(tool.name, regOptions?.when)
+        return () => {
+          tools.delete(tool.name)
+          toolWhens.delete(tool.name)
+        }
       },
     },
     systemPrompt: {
       section(spec) {
         promptSectionFn = spec.text
+        promptSectionInterpolate = spec.interpolate
         return () => { promptSectionFn = undefined }
       },
+      ...(options.supportPromptContext ? {
+        context(spec: { name: string; order: number; interpolate?: boolean; text: (ctx: { agent?: DshAgent }) => string }) {
+          promptContextFn = spec.text
+          promptContextInterpolate = spec.interpolate
+          return () => { promptContextFn = undefined }
+        },
+        getContextOrder: () => 500,
+      } : {}),
       getSectionOrder: () => 500,
     },
     workingDirectory: {
@@ -249,6 +269,7 @@ function createMockHost(options: {
     sessionAppends,
     agents,
     tools,
+    toolWhens,
     commands,
     routes,
     sentMessages,
@@ -257,9 +278,15 @@ function createMockHost(options: {
     steered,
     failSendMessageTargets,
     activationControls,
+    activationSpecs,
     getService: () => provided.get('swarm') as SwarmService | undefined,
     emit,
     getPrompt: (agent: DshAgent) => promptSectionFn?.({ agent }) ?? '',
+    getPromptContext: (agent: DshAgent) => promptContextFn?.({ agent }) ?? '',
+    getPromptFlags: () => ({
+      sectionInterpolate: promptSectionInterpolate,
+      contextInterpolate: promptContextInterpolate,
+    }),
   }
 }
 
@@ -1002,5 +1029,133 @@ describe('SwarmService end-to-end integration', () => {
       await rm(repo, { recursive: true, force: true }).catch(() => undefined)
       await rm(wsRoot, { recursive: true, force: true }).catch(() => undefined)
     }
+  })
+
+  it('enforces strict tool argument validation (INVALID_ARGS), when-gating, isConcurrencySafe, and static/dynamic prompt split', async () => {
+    const host = createMockHost({ supportPromptContext: true })
+    await apply(host.ctx, { enableWorkspaces: false })
+
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const readTool = host.tools.get('swarm_read')!
+    const waitTool = host.tools.get('swarm_wait')!
+    const signal = new AbortController().signal
+
+    // `when` gating hides board tools until swarm is active
+    expect(host.toolWhens.get('swarm')).toBeUndefined()
+    expect(host.toolWhens.get('swarm_post')?.({ agent: host.root })).toBe(false)
+    expect(host.toolWhens.get('swarm_read')?.({ agent: host.root })).toBe(false)
+    expect(host.toolWhens.get('swarm_wait')?.({ agent: host.root })).toBe(false)
+
+    // `isConcurrencySafe` marks read-only operations safe
+    expect(readTool.isConcurrencySafe?.({})).toBe(true)
+    expect(swarmTool.isConcurrencySafe?.({ action: 'status' })).toBe(true)
+    expect(swarmTool.isConcurrencySafe?.({ action: 'models' })).toBe(true)
+    expect(swarmTool.isConcurrencySafe?.({ action: 'add' })).toBe(false)
+
+    // Strict validation rejects wrong types (e.g. string "3" for integer n) and unknown keys with INVALID_ARGS
+    await expect(
+      swarmTool.execute({ action: 'add', name: 'coder', brief: 'Work', n: '3' }, { agent: host.root, signal }),
+    ).rejects.toMatchObject({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+
+    await expect(
+      swarmTool.execute({ action: 'kill', name: 'coder', force: 'true' }, { agent: host.root, signal }),
+    ).rejects.toMatchObject({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+
+    await expect(
+      swarmTool.execute({ action: 'status', bogusKey: 123 }, { agent: host.root, signal }),
+    ).rejects.toMatchObject({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+
+    // Workspace enum reflects enableWorkspaces: false
+    const wsProp = (swarmTool.parameters.properties as Record<string, { enum?: string[] }>).workspace!
+    expect(wsProp.enum).toEqual(['inherit'])
+
+    // Spawn worker (and verify maxDepth is NOT hardcoded to 4)
+    await swarmTool.execute({ action: 'add', name: 'coder', brief: 'Build feature.' }, { agent: host.root, signal })
+    expect(host.activationSpecs[0]!.maxDepth).toBeUndefined()
+
+    // Now `when` gating enables board tools
+    expect(host.toolWhens.get('swarm_post')?.({ agent: host.root })).toBe(true)
+    expect(host.toolWhens.get('swarm_read')?.({ agent: host.root })).toBe(true)
+    expect(host.toolWhens.get('swarm_wait')?.({ agent: host.root })).toBe(true)
+
+    // Prompt split: static section stays identical across posts; dynamic context updates; both disable {{}} interpolation
+    expect(host.getPromptFlags()).toEqual({ sectionInterpolate: false, contextInterpolate: false })
+    const sectionBefore = host.getPrompt(host.root)
+    const contextBefore = host.getPromptContext(host.root)
+    expect(sectionBefore).toContain('Coordinator Playbook')
+    expect(sectionBefore).not.toContain('Recent Board Activity')
+    expect(contextBefore).toContain('Board head: #1')
+
+    await postTool.execute({ message: '@coder check ${{ github.ref }} template' }, { agent: host.root, signal })
+    const sectionAfter = host.getPrompt(host.root)
+    const contextAfter = host.getPromptContext(host.root)
+    expect(sectionAfter).toBe(sectionBefore)
+    expect(contextAfter).toContain('Board head: #2')
+    expect(contextAfter).toContain('${{ github.ref }}')
+  })
+
+  it('handles swarm_wait soft timeout, stopReason aborted/max-tokens/refusal + diagnostic, and maxBoardPosts trimming', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { enableWorkspaces: false, maxBoardPosts: 20, rateLimitPerMinute: 0 })
+    const service = host.getService()!
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const signal = new AbortController().signal
+
+    await swarmTool.execute({ action: 'add', name: 'alpha', brief: 'Task A.' }, { agent: host.root, signal })
+    await swarmTool.execute({ action: 'add', name: 'beta', brief: 'Task B.' }, { agent: host.root, signal })
+    const alpha = [...host.agents.values()].find(a => a.id.includes('alpha'))!
+    const beta = [...host.agents.values()].find(a => a.id.includes('beta'))!
+
+    // 1. Soft timeout resolves cleanly instead of hanging forever
+    const waitRes = await service.waitForBoard(host.root, { since: 2, mentionsOnly: true, timeoutMs: 25, signal })
+    expect(waitRes.woken).toBe(false)
+    expect(waitRes.timedOut).toBe(true)
+    expect(waitRes.posts).toEqual([])
+
+    // 2. Killing alpha while its activation settles with `aborted` must NOT produce a bogus "stopped abnormally" post
+    const killPromise = swarmTool.execute({ action: 'kill', name: 'alpha' }, { agent: host.root, signal })
+    host.activationControls.get(alpha.id)!.resolve({ stopReason: 'aborted' })
+    host.emit('subagent/end', {
+      runId: 'run-abort',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: alpha.id,
+      local: true,
+      stopReason: 'aborted',
+    })
+    await killPromise
+    const viewAfterKill = await service.getView(host.root)
+    expect(viewAfterKill.posts.some(p => p.content.includes('stopped abnormally'))).toBe(false)
+    const alphaRow = viewAfterKill.members.find(m => m.name === 'alpha')!
+    expect(alphaRow.failureCount ?? 0).toBe(0)
+
+    // 3. `max-tokens` with provider `diagnostic` produces tailored replace hint
+    host.emit('subagent/end', {
+      runId: 'run-max',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: beta.id,
+      local: true,
+      stopReason: 'max-tokens',
+      diagnostic: 'context window 128k exceeded',
+    })
+    await new Promise(r => setTimeout(r, 15))
+    const viewAfterMax = await service.getView(host.root)
+    const betaRow = viewAfterMax.members.find(m => m.name === 'beta')!
+    expect(betaRow.lastError).toContain('context window 128k exceeded')
+    const alertPost = viewAfterMax.posts.find(p => p.content.includes('hit its token limit'))
+    expect(alertPost).toBeDefined()
+    expect(alertPost!.content).toContain('replace')
+
+    // 4. `maxBoardPosts` trims oldest posts while preserving monotonically increasing `head`
+    for (let i = 0; i < 25; i += 1) {
+      await postTool.execute({ message: `Update ${i}` }, { agent: host.root, signal })
+    }
+    const trimmedView = await service.getView(host.root)
+    expect(trimmedView.posts.length).toBeLessThanOrEqual(20)
+    expect(trimmedView.head).toBeGreaterThan(25)
+    expect(trimmedView.posts[trimmedView.posts.length - 1]!.seq).toBe(trimmedView.head)
   })
 })

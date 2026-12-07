@@ -1,4 +1,5 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { fallbackTranslate, type SwarmTranslate } from './locales.ts'
 import { Avatar, Icon, cx } from './ui.tsx'
 
 export interface ComposerHandle {
@@ -15,9 +16,12 @@ export interface ComposerProps {
   readonly sessionId: string
   readonly members: readonly ComposerMember[]
   readonly onSend: (content: string) => Promise<boolean>
+  readonly t?: SwarmTranslate
 }
 
 const MAX_HEIGHT = 168
+const DRAFT_DEBOUNCE_MS = 300
+const MENTION_LIST_ID = 'sw-mention-list'
 const MENTION_RE = /(^|\s)@([a-z0-9_-]{0,24})$/i
 
 function draftKey(sessionId: string): string {
@@ -42,7 +46,7 @@ function writeDraft(sessionId: string, value: string): void {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
-  { sessionId, members, onSend },
+  { sessionId, members, onSend, t = fallbackTranslate },
   ref,
 ) {
   const [draft, setDraft] = useState(() => readDraft(sessionId))
@@ -52,9 +56,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const taRef = useRef<HTMLTextAreaElement | null>(null)
   /** Set when Enter was consumed (send / pick mention) so a late line-break input can be ignored. */
   const enterConsumedRef = useRef(false)
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const draftLatestRef = useRef<{ sessionId: string; value: string }>({ sessionId, value: draft })
+  draftLatestRef.current = { sessionId, value: draft }
 
   useEffect(() => { setDraft(readDraft(sessionId)) }, [sessionId])
-  useEffect(() => { writeDraft(sessionId, draft) }, [sessionId, draft])
+
+  // Debounce sessionStorage persistence and flush on unmount/session switch.
+  useEffect(() => {
+    const timer = setTimeout(() => { writeDraft(sessionId, draft) }, DRAFT_DEBOUNCE_MS)
+    return () => { clearTimeout(timer) }
+  }, [sessionId, draft])
+
+  useEffect(() => () => {
+    if (blurTimerRef.current) clearTimeout(blurTimerRef.current)
+    writeDraft(draftLatestRef.current.sessionId, draftLatestRef.current.value)
+  }, [])
 
   // Auto-grow
   useLayoutEffect(() => {
@@ -117,13 +134,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!content || sending) return
     setSending(true)
     setDraft('') // optimistic clear
+    writeDraft(sessionId, '')
     setMentionQuery(null)
     const ok = await onSend(content)
     // Restore on failure; otherwise drop any stray whitespace (e.g. a leaked Enter).
     setDraft(prev => (ok ? (prev.trim() ? prev : '') : (prev.trim() ? prev : content)))
     setSending(false)
     taRef.current?.focus()
-  }, [draft, sending, onSend])
+  }, [draft, sending, onSend, sessionId])
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return
@@ -148,6 +166,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   const canSend = draft.trim().length > 0 && !sending
+  const mentionOpen = candidates.length > 0
+  const activeOptionId = mentionOpen && candidates[activeIdx] ? `sw-mention-opt-${candidates[activeIdx]!.name}` : undefined
 
   /** Toolbar "@" button: insert an @ at the caret and open the member picker. */
   const startMention = (): void => {
@@ -168,11 +188,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   return (
     <div className="sw-composer">
-      {candidates.length > 0 && (
-        <div className="sw-mention-menu" role="listbox">
+      {mentionOpen && (
+        <div id={MENTION_LIST_ID} className="sw-mention-menu" role="listbox">
           {candidates.map((c, i) => (
             <button
               key={c.name}
+              id={`sw-mention-opt-${c.name}`}
               type="button"
               role="option"
               aria-selected={i === activeIdx}
@@ -184,7 +205,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 ? <span className="sw-avatar sw-avatar-all" style={{ width: 18, height: 18 }}><Icon.At size={11} /></span>
                 : <Avatar name={c.name} role={c.role} size={18} />}
               <span className="sw-mention-name">@{c.name}</span>
-              <span className="sw-mention-role">{c.name === 'all' ? 'everyone' : c.role}</span>
+              <span className="sw-mention-role">{c.name === 'all' ? t('composer.everyone') : c.role}</span>
             </button>
           ))}
         </div>
@@ -192,7 +213,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       <div
         className={cx('sw-composer-box', sending && 'is-sending')}
         onMouseDown={e => {
-          // Clicking the card's padding focuses the editor instead of blurring it.
           if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains('sw-composer-bar')) {
             e.preventDefault()
             taRef.current?.focus()
@@ -203,43 +223,61 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           ref={taRef}
           className="sw-composer-input"
           rows={1}
-          placeholder="Message the board…"
+          placeholder={t('composer.placeholder')}
+          aria-label={t('composer.inputLabel')}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={mentionOpen}
+          aria-controls={mentionOpen ? MENTION_LIST_ID : undefined}
+          aria-activedescendant={activeOptionId}
           value={draft}
           onChange={e => {
             const inputType = (e.nativeEvent as InputEvent).inputType
             if (enterConsumedRef.current && (inputType === 'insertLineBreak' || inputType === 'insertParagraph')) {
               enterConsumedRef.current = false
-              return // Enter was already handled as send / mention pick
+              return
             }
             if (sending && !e.target.value.trim()) return
             setDraft(e.target.value)
             syncMention(e.target.value, e.target.selectionStart ?? e.target.value.length)
           }}
           onClick={e => { syncMention(e.currentTarget.value, e.currentTarget.selectionStart ?? 0) }}
-          onBlur={() => { setTimeout(() => { setMentionQuery(null) }, 120) }}
+          onFocus={() => {
+            if (blurTimerRef.current) {
+              clearTimeout(blurTimerRef.current)
+              blurTimerRef.current = null
+            }
+          }}
+          onBlur={() => {
+            if (blurTimerRef.current) clearTimeout(blurTimerRef.current)
+            blurTimerRef.current = setTimeout(() => {
+              blurTimerRef.current = null
+              setMentionQuery(null)
+            }, 120)
+          }}
           onKeyDown={onKeyDown}
         />
         <div className="sw-composer-bar">
           <button
             type="button"
             className="sw-composer-tool"
-            title="Mention a member"
-            aria-label="Mention a member"
+            title={t('composer.mentionBtn')}
+            aria-label={t('composer.mentionBtn')}
             onMouseDown={e => { e.preventDefault() }}
             onClick={startMention}
           >
             <Icon.At size={14} />
           </button>
           <span className="sw-composer-hint">
-            <kbd>↵</kbd> send <span className="sw-dot">·</span> <kbd>⇧↵</kbd> newline
+            <kbd>↵</kbd> {t('composer.hintSend')} <span className="sw-dot">·</span> <kbd>⇧↵</kbd> {t('composer.hintNewline')}
           </span>
           <button
             type="button"
             className="sw-send"
             disabled={!canSend}
             onClick={() => { void send() }}
-            title="Send (Enter)"
-            aria-label="Send"
+            title={t('composer.sendTitle')}
+            aria-label={t('composer.send')}
           >
             {sending ? <span className="sw-send-spinner" /> : <Icon.Send size={13} />}
           </button>

@@ -33,19 +33,11 @@ await esbuild.build({
 // 2. Client Browser ModuleLoader bundle (`lib/client.js`)
 // Matches DeepSeek Harness Desktop & WebUI's window.__ModuleLoader__.load contract:
 // wraps CJS output inside a closure factory that resolves platform modules via injected `require`.
+// Keep this list aligned with modules actually required by the client bundle (add any new
+// non-baseline runtime import to `package.json`'s `dsh.client.external` as well).
 const clientExternals = [
   'react',
   'react/jsx-runtime',
-  'react-dom',
-  'react-dom/client',
-  '@deepseek-ai/cordis',
-  'zod',
-  '@deepseek-ai/dsh-client-store',
-  '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives',
-  '@deepseek-ai/dsh-client-ui-dockkit',
-  '@deepseek-ai/dsh-client-ui-sidebar-right',
-  '@deepseek-ai/dsh-client-ui-session',
 ]
 
 await esbuild.build({

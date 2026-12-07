@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { DshHostContext, SwarmStateSnapshot } from '../src/shared/types.ts'
-import { SWARM_DOMAIN_SPEC, SwarmStore, type SwarmStorageDomain } from '../src/host/store.ts'
+import { SWARM_DOMAIN_SPEC, SwarmPersistenceError, SwarmStore, type SwarmStorageDomain } from '../src/host/store.ts'
 import { emptySwarmState } from '../src/host/state.ts'
 
 function fakeStorageDomain() {
@@ -135,5 +135,62 @@ describe('SwarmStore', () => {
     expect(snapB).toEqual(emptySwarmState(2))
     // Neither read seeded the internal map; distinct inert snapshots are returned.
     expect(snapA).not.toBe(snapB)
+  })
+
+  it('declares invalidRecords backup-and-skip, rolls back memory, and throws SWARM_PERSISTENCE_UNCONFIRMED on put failure', async () => {
+    expect(SWARM_DOMAIN_SPEC.invalidRecords).toBe('backup-and-skip')
+
+    let shouldFail = true
+    const records = new Map<string, SwarmStateSnapshot>()
+    const table = {
+      get: (key: string) => records.get(key),
+      entries: () => records.entries(),
+      put: async (key: string, value: SwarmStateSnapshot) => {
+        if (shouldFail) throw new Error('disk full')
+        records.set(key, value)
+      },
+    }
+    const storage: SwarmStorageDomain = {
+      open: async () => ({ table: () => table, close: async () => undefined }),
+    }
+    const ctx = { get: (n: string) => (n === 'storageDomain' ? storage : undefined) } as unknown as DshHostContext
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const store = new SwarmStore(2)
+      await store.open(ctx)
+      expect(store.isDurable).toBe(true)
+
+      let caught: unknown
+      try {
+        await store.updateDurable('root-fail', state => ({ ...state, active: true, title: 'Unsaved' }))
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(SwarmPersistenceError)
+      expect((caught as SwarmPersistenceError).code).toBe('SWARM_PERSISTENCE_UNCONFIRMED')
+      // Rolled back so memory cannot diverge from disk
+      expect(store.get('root-fail').active).toBe(false)
+      expect(store.isDurable).toBe(false)
+      expect(store.lastError).toContain('disk full')
+
+      // Subsequent successful write recovers durability
+      shouldFail = false
+      await store.updateDurable('root-fail', state => ({ ...state, active: true, title: 'Saved' }))
+      expect(store.get('root-fail').title).toBe('Saved')
+      expect(store.isDurable).toBe(true)
+      expect(store.lastError).toBeUndefined()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('rejects schema-invalid transitions before mutating in-memory state', async () => {
+    const store = new SwarmStore(2)
+    await store.open(memoryHost())
+    expect(() =>
+      store.update('root-bad', state => ({ ...state, maxLiveWorkers: 0 })),
+    ).toThrow(/Refusing to commit invalid swarm state/)
+    expect(store.get('root-bad').maxLiveWorkers).toBe(2)
   })
 })

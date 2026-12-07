@@ -12,11 +12,11 @@ Antigravity 风格的多智能体 **Swarm** 编排插件，专为 **DeepSeek Har
   - `swarm_wait`：按 `since` / `mentions_only` 阻塞等待下一条相关板贴（内置 `wait_check` 防丢唤醒，替代轮询 `status`）。
 - **三种工作区隔离模式（`workspace`）**：
   - `inherit`：共享当前目录（适合调研、代码审阅）；
-  - `share`：从 `HEAD` 在 `~/.dsh/swarm-workspaces/` 创建独立 `git worktree` 与独立分支，并行改代码/编译互不冲突（注意：父工作区未提交改动不会带过去）；
+  - `share`：从 `HEAD` 在 `~/.dsh/swarm-workspaces/` 创建独立 `git worktree` 与独立分支，并行改代码/编译互不冲突（注意：父工作区未提交改动不会带过去；在严格的 `workspace-write` 沙箱下，若父仓库 `.git` 目录不在子会话可写边界内，worker 的 `git commit` 可能需要将仓库根加入可写目录或放宽沙箱策略）；
   - `branch`：独立 `git clone --local`。
 - **桌面端原生可视化面板（Swarm Board）**：
   - 会话主视图 **Swarm** 标签页与右侧边栏 **Swarm Board** 标签页（快捷键 `⌘⇧M`）：基于 `etag`/delta/tail 增量轮询与历史分页（`/api/swarm.state` + `/api/swarm.messages`）、实时名册状态灯与未读计数、停滞告警、未读 `New` 分隔线、可点击跳转并高亮的 `#seq` 引用、一键热切换模型、一键 Stop/Kill、+ Worker 表单与带 `@mention` 快捷标签的共享消息板输入框；
-  - 对话框直接支持 `/swarm [status | title <名称> | cleanup | <目标任务>]` 斜杠命令。
+  - 对话框直接支持 `/swarm [status | title <名称> | cleanup [--force] | <目标任务>]` 斜杠命令（`cleanup` 默认跳过含未提交或未合并改动的孤儿工作区，仅在显式传 `--force` 时强制清理）。
 
 ### 数据与持久化
 

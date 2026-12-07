@@ -36,6 +36,9 @@ jobs:
       - name: Build host & client bundles
         run: pnpm run build
 
+      - name: Verify committed lib/ matches src/
+        run: git diff --exit-code -- lib/
+
       - name: Run tests
         run: pnpm test
 

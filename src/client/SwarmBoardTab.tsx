@@ -4,9 +4,15 @@ import { postSwarmAction } from './api.ts'
 import { AddWorkerSheet, type AddWorkerRequest } from './AddWorkerSheet.tsx'
 import { BoardFeed } from './BoardFeed.tsx'
 import { Composer, type ComposerHandle } from './Composer.tsx'
+import { fallbackTranslate, type SwarmTranslate } from './locales.ts'
 import { MemberRoster } from './MemberRoster.tsx'
 import { Avatar, Icon, cx } from './ui.tsx'
-import { useNow, useSwarmState } from './useSwarmState.ts'
+import { useSwarmState } from './useSwarmState.ts'
+
+export interface RefreshShortcutHint {
+  readonly aria?: string
+  readonly keys?: readonly string[] | string
+}
 
 export interface SwarmBoardTabProps {
   readonly sessionId: string
@@ -16,6 +22,14 @@ export interface SwarmBoardTabProps {
    * board a bounded height (the same contract the built-in Trajectory view uses).
    */
   readonly variant?: 'view' | 'pane'
+  /** Whether this mounted surface is currently visible (from `useTabInfo`/`usePanelInfo`). */
+  readonly visible?: boolean
+  /** Optional platform refresh shortcut hint from `useTabInfo().tab.refreshShortcut`. */
+  readonly refreshShortcut?: RefreshShortcutHint
+  /** Optional tab command binder from `useTabInfo().tab.actions.bindCommands`. */
+  readonly bindCommands?: (handlers: { readonly refresh?: () => void }) => (() => void) | void
+  /** Localized translator bound to `swarm` namespace. */
+  readonly t?: SwarmTranslate
 }
 
 const UI_PREFS_KEY = 'dsh-swarm-ui-prefs'
@@ -37,7 +51,13 @@ function writePrefs(p: UiPrefs): void {
   try { globalThis.localStorage?.setItem(UI_PREFS_KEY, JSON.stringify(p)) } catch { /* ignore */ }
 }
 
-function StatusSummary({ members }: { readonly members: readonly SwarmMemberView[] }): React.ReactElement {
+function formatShortcutKeys(keys: RefreshShortcutHint['keys']): string | undefined {
+  if (!keys) return undefined
+  if (typeof keys === 'string') return keys
+  return keys.length > 0 ? keys.join('') : undefined
+}
+
+function StatusSummary({ members, t }: { readonly members: readonly SwarmMemberView[]; readonly t: SwarmTranslate }): React.ReactElement {
   const counts = { working: 0, waiting: 0, stopped: 0, failed: 0 }
   for (const m of members) {
     if (m.phase === 'failed') counts.failed += 1
@@ -47,21 +67,21 @@ function StatusSummary({ members }: { readonly members: readonly SwarmMemberView
   }
   return (
     <span className="sw-summary">
-      {counts.working > 0 && <span className="sw-summary-item" data-state="working"><i />{counts.working} working</span>}
-      {counts.waiting > 0 && <span className="sw-summary-item" data-state="waiting"><i />{counts.waiting} idle</span>}
-      {counts.stopped > 0 && <span className="sw-summary-item" data-state="stopped"><i />{counts.stopped} stopped</span>}
-      {counts.failed > 0 && <span className="sw-summary-item" data-state="failed"><i />{counts.failed} failed</span>}
-      {counts.working + counts.waiting + counts.stopped + counts.failed === 0 && <span className="sw-muted">No members yet</span>}
+      {counts.working > 0 && <span className="sw-summary-item" data-state="working"><i />{t('summary.working', { count: counts.working })}</span>}
+      {counts.waiting > 0 && <span className="sw-summary-item" data-state="waiting"><i />{t('summary.idle', { count: counts.waiting })}</span>}
+      {counts.stopped > 0 && <span className="sw-summary-item" data-state="stopped"><i />{t('summary.stopped', { count: counts.stopped })}</span>}
+      {counts.failed > 0 && <span className="sw-summary-item" data-state="failed"><i />{t('summary.failed', { count: counts.failed })}</span>}
+      {counts.working + counts.waiting + counts.stopped + counts.failed === 0 && <span className="sw-muted">{t('summary.empty')}</span>}
     </span>
   )
 }
 
-function CapacityMeter({ used, max }: { readonly used: number; readonly max: number }): React.ReactElement {
+function CapacityMeter({ used, max, t }: { readonly used: number; readonly max: number; readonly t: SwarmTranslate }): React.ReactElement {
   const pct = max > 0 ? Math.min(1, used / max) : 0
   const r = 7
   const c = 2 * Math.PI * r
   return (
-    <span className="sw-capacity" title={`${used} of ${max} worker slots in use`} data-full={pct >= 1 ? 'true' : undefined}>
+    <span className="sw-capacity" title={t('capacity.title', { used, max })} data-full={pct >= 1 ? 'true' : undefined}>
       <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
         <circle cx="9" cy="9" r={r} className="sw-capacity-track" />
         <circle
@@ -78,16 +98,46 @@ function CapacityMeter({ used, max }: { readonly used: number; readonly max: num
   )
 }
 
-function EditableTitle({ title, onRename }: { readonly title: string; readonly onRename: (t: string) => void }): React.ReactElement {
+function EditableTitle({
+  title,
+  onRename,
+  t,
+}: {
+  readonly title: string
+  readonly onRename: (t: string) => void
+  readonly t: SwarmTranslate
+}): React.ReactElement {
   const [editing, setEditing] = useState(false)
   const [value, setValue] = useState(title)
   useEffect(() => { if (!editing) setValue(title) }, [title, editing])
 
   if (!editing) {
     return (
-      <h3 className="sw-title" title={`${title} — double-click to rename`} onDoubleClick={() => { setEditing(true) }}>
-        {title}
-      </h3>
+      <div className="sw-title-wrap">
+        <h3
+          className="sw-title"
+          tabIndex={0}
+          title={t('title.renameHint', { title })}
+          onDoubleClick={() => { setEditing(true) }}
+          onKeyDown={e => {
+            if (e.key === 'Enter' || e.key === 'F2') {
+              e.preventDefault()
+              setEditing(true)
+            }
+          }}
+        >
+          {title}
+        </h3>
+        <button
+          type="button"
+          className="sw-icon-btn sw-title-edit"
+          title={t('title.renameLabel')}
+          aria-label={t('title.renameLabel')}
+          onClick={() => { setEditing(true) }}
+        >
+          <Icon.Edit size={11} />
+        </button>
+      </div>
     )
   }
   const commit = (): void => {
@@ -98,6 +148,7 @@ function EditableTitle({ title, onRename }: { readonly title: string; readonly o
   return (
     <input
       className="sw-title-input"
+      aria-label={t('title.inputLabel')}
       autoFocus
       value={value}
       onChange={e => { setValue(e.target.value) }}
@@ -110,9 +161,26 @@ function EditableTitle({ title, onRename }: { readonly title: string; readonly o
   )
 }
 
-export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProps): React.ReactElement {
-  const { view, error, refreshing, loadingEarlier, refresh, applyView, loadEarlier, loadToSeq, setError } = useSwarmState(sessionId)
-  const now = useNow()
+export function SwarmBoardTab({
+  sessionId,
+  variant = 'pane',
+  visible = true,
+  refreshShortcut,
+  bindCommands,
+  t = fallbackTranslate,
+}: SwarmBoardTabProps): React.ReactElement {
+  const {
+    view,
+    error,
+    refreshing,
+    loadingEarlier,
+    refresh,
+    ensureModels,
+    applyView,
+    loadEarlier,
+    loadToSeq,
+    setError,
+  } = useSwarmState(sessionId, { enabled: visible })
 
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
   const [showAdd, setShowAdd] = useState(false)
@@ -128,6 +196,17 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
   useEffect(() => () => {
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
   }, [])
+
+  // Bind host right-sidebar refresh command (`page.refresh`) when available.
+  useEffect(() => {
+    if (!bindCommands) return undefined
+    return bindCommands({ refresh: () => { void refresh(false) } })
+  }, [bindCommands, refresh])
+
+  // Load model catalog on demand when opening the Add Worker sheet.
+  useEffect(() => {
+    if (showAdd) void ensureModels()
+  }, [showAdd, ensureModels])
 
   const updatePrefs = useCallback((patch: Partial<UiPrefs>) => {
     setPrefs(prev => {
@@ -171,8 +250,11 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
     return posts
   }, [view?.posts, filterMember, deferredSearch, prefs.showEvents])
 
-  // Global shortcuts inside the board: "/" focuses search, Esc clears filters.
+  // Global shortcuts inside the board: "/" focuses search, Esc clears filters (stable listener via ref).
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const keyStateRef = useRef({ search, filterMember, showAdd })
+  keyStateRef.current = { search, filterMember, showAdd }
+
   const rootProps = {
     className: 'sw-root',
     ref: rootRef,
@@ -182,6 +264,7 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
     // width-resize strips are removed and the host composer floats over the view's bottom band.
     ...(variant === 'view' ? { 'data-conversation-composer-overlay': '' } : {}),
   }
+
   useEffect(() => {
     const el = rootRef.current
     if (!el) return
@@ -189,14 +272,14 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
       const target = e.target as HTMLElement | null
       const typing = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
       if (e.key === '/' && !typing) { e.preventDefault(); searchRef.current?.focus() }
-      if (e.key === 'Escape' && !showAdd) {
-        if (target === searchRef.current && search) { setSearch(''); return }
-        if (filterMember) setFilterMember(null)
+      if (e.key === 'Escape' && !keyStateRef.current.showAdd) {
+        if (target === searchRef.current && keyStateRef.current.search) { setSearch(''); return }
+        if (keyStateRef.current.filterMember) setFilterMember(null)
       }
     }
     el.addEventListener('keydown', onKey)
     return () => { el.removeEventListener('keydown', onKey) }
-  }, [search, filterMember, showAdd])
+  }, [])
 
   const handleMention = useCallback((name: string) => { composerRef.current?.insertMention(name) }, [])
   const handleFilter = useCallback((name: string | null) => { setFilterMember(name) }, [])
@@ -252,17 +335,30 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
     [activeMembers],
   )
 
+  const refreshKeysLabel = formatShortcutKeys(refreshShortcut?.keys)
+  const refreshTitle = refreshKeysLabel
+    ? t('board.refreshWithKey', { keys: refreshKeysLabel })
+    : t('board.refresh')
+
   /* ---------------------------------- states ---------------------------------- */
 
   if (!view) {
     return (
       <div {...rootProps}>
-        <div className="sw-skeleton">
+        <div className="sw-skeleton" role="status" aria-busy="true" aria-label={t('board.loading')}>
           <div className="sw-skel sw-skel-title" />
           <div className="sw-skel sw-skel-row" />
           <div className="sw-skel sw-skel-row" />
           <div className="sw-skel sw-skel-block" />
-          {error && <div className="sw-banner sw-banner-error"><Icon.Alert />{error}</div>}
+          {error && (
+            <div className="sw-banner sw-banner-error" role="alert">
+              <Icon.Alert />
+              <span className="sw-banner-text">{error}</span>
+              <button type="button" className="sw-btn sw-btn-xs" onClick={() => { void refresh(false) }}>
+                {t('board.retry')}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     )
@@ -273,21 +369,26 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
       <div {...rootProps}>
         <div className="sw-hero">
           <span className="sw-hero-icon"><Icon.Swarm size={26} /></span>
-          <h3 className="sw-hero-title">Swarm Board</h3>
-          <p className="sw-hero-text">
-            Run parallel agents on a shared board — <code>@mention</code> wakeups, git worktree isolation
-            and hot model switching.
-          </p>
+          <h3 className="sw-hero-title">{t('board.heroTitle')}</h3>
+          <p className="sw-hero-text">{t('board.heroDesc')}</p>
           <button
             type="button"
             className="sw-btn sw-btn-primary sw-btn-lg"
             disabled={pending.has('enable')}
             onClick={() => { void runAction('enable', () => postSwarmAction({ sessionId, action: 'enable' })) }}
           >
-            {pending.has('enable') ? 'Starting…' : 'Start a swarm'}
+            {pending.has('enable') ? t('board.starting') : t('board.start')}
           </button>
-          <span className="sw-muted sw-small">or type <code>/swarm &lt;goal&gt;</code> in chat</span>
-          {error && <div className="sw-banner sw-banner-error"><Icon.Alert />{error}</div>}
+          <span className="sw-muted sw-small">{t('board.heroHint')}</span>
+          {error && (
+            <div className="sw-banner sw-banner-error" role="alert">
+              <Icon.Alert />
+              <span className="sw-banner-text">{error}</span>
+              <button type="button" className="sw-btn sw-btn-xs" onClick={() => { void refresh(false) }}>
+                {t('board.retry')}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     )
@@ -303,16 +404,17 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
       <header className="sw-header">
         <span className="sw-header-icon"><Icon.Swarm size={16} /></span>
         <div className="sw-header-main">
-          <EditableTitle title={view.title} onRename={handleRename} />
-          <StatusSummary members={activeMembers} />
+          <EditableTitle title={view.title} onRename={handleRename} t={t} />
+          <StatusSummary members={activeMembers} t={t} />
         </div>
-        <CapacityMeter used={view.liveWorkers} max={view.maxLiveWorkers} />
+        <CapacityMeter used={view.liveWorkers} max={view.maxLiveWorkers} t={t} />
         <button
           type="button"
           className={cx('sw-icon-btn', refreshing && 'is-spinning')}
-          title="Refresh (reloads model list)"
-          aria-label="Refresh"
-          onClick={() => { void refresh(true) }}
+          title={refreshTitle}
+          aria-label={t('board.refresh')}
+          aria-keyshortcuts={refreshShortcut?.aria}
+          onClick={() => { void refresh(models.length === 0) }}
         >
           <Icon.Refresh />
         </button>
@@ -320,8 +422,8 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
           type="button"
           className="sw-icon-btn sw-add-btn"
           disabled={remainingSlots === 0 && !showAdd}
-          title={showAdd ? 'Close' : remainingSlots === 0 ? 'Worker limit reached' : 'Add a worker'}
-          aria-label="Add worker"
+          title={showAdd ? t('board.close') : remainingSlots === 0 ? t('board.addWorkerFull') : t('board.addWorker')}
+          aria-label={t('board.addWorker')}
           onClick={() => { setShowAdd(v => !v) }}
           aria-expanded={showAdd}
         >
@@ -333,17 +435,26 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
         <div className="sw-banner sw-banner-error" role="alert">
           <Icon.Alert />
           <span className="sw-banner-text">{error}</span>
-          <button type="button" className="sw-icon-btn" aria-label="Dismiss" onClick={() => { setError(null) }}>
+          <button type="button" className="sw-btn sw-btn-xs" onClick={() => { void refresh(false) }}>
+            {t('board.retry')}
+          </button>
+          <button type="button" className="sw-icon-btn" aria-label={t('board.dismiss')} onClick={() => { setError(null) }}>
             <Icon.X size={12} />
           </button>
         </div>
       )}
+      {view.durable === false && (
+        <div className="sw-banner sw-banner-warn" role="status">
+          <Icon.Alert />
+          <span className="sw-banner-text">{t('board.storageWarning')}</span>
+        </div>
+      )}
       {view.stallWarning && (
-        <div className="sw-banner sw-banner-warn">
+        <div className="sw-banner sw-banner-warn" role="status">
           <Icon.Alert />
           <span className="sw-banner-text">{view.stallWarning}</span>
           <button type="button" className="sw-btn sw-btn-xs" onClick={() => { handleMention('coordinator') }}>
-            Nudge lead
+            {t('board.nudgeLead')}
           </button>
         </div>
       )}
@@ -360,6 +471,7 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
             busy={pending.has('add')}
             onSubmit={handleAdd}
             onClose={() => { setShowAdd(false) }}
+            t={t}
           />
         </div>
       )}
@@ -378,6 +490,7 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
         onKill={handleKill}
         onPruneDone={handlePruneDone}
         onInterrupt={handleInterrupt}
+        t={t}
       />
 
       {/* Board toolbar */}
@@ -386,19 +499,20 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
           <Icon.Search size={13} />
           <input
             ref={searchRef}
-            placeholder="Search board"
+            placeholder={t('board.search')}
+            aria-label={t('board.search')}
             value={search}
             onChange={e => { setSearch(e.target.value) }}
             spellCheck={false}
           />
           {search ? (
-            <button type="button" className="sw-search-clear" aria-label="Clear search" onClick={() => { setSearch('') }}>
+            <button type="button" className="sw-search-clear" aria-label={t('board.clearSearch')} onClick={() => { setSearch('') }}>
               <Icon.X size={11} />
             </button>
           ) : <kbd className="sw-search-kbd">/</kbd>}
         </label>
         {filterMember && (
-          <button type="button" className="sw-filter-chip" onClick={() => { setFilterMember(null) }} title="Clear filter (Esc)">
+          <button type="button" className="sw-filter-chip" onClick={() => { setFilterMember(null) }} title={t('board.clearFilter')}>
             <Avatar name={filterMember} size={14} />
             {filterMember}
             <Icon.X size={10} />
@@ -407,14 +521,15 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
         <button
           type="button"
           className="sw-toggle"
+          aria-pressed={prefs.showEvents}
           data-active={prefs.showEvents ? 'true' : undefined}
-          title={prefs.showEvents ? 'Hide system events' : 'Show system events'}
+          title={prefs.showEvents ? t('board.hideEvents') : t('board.showEvents')}
           onClick={() => { updatePrefs({ showEvents: !prefs.showEvents }) }}
         >
           <Icon.Filter size={12} />
-          Events
+          {t('board.events')}
         </button>
-        <span className="sw-feed-count" title="Visible / loaded messages">
+        <span className="sw-feed-count" title={t('board.feedCountTitle')}>
           {filtering ? `${visiblePosts.length}/` : ''}{view.totalPosts ?? view.posts.length}
         </span>
       </div>
@@ -426,7 +541,6 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
         onLoadEarlier={() => { void loadEarlier() }}
         query={deferredSearch}
         filterKey={filterKey}
-        now={now}
         onMentionClick={handleFilter}
         onSeqClick={handleSeqClick}
         highlightSeq={highlightSeq}
@@ -434,11 +548,12 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
           ? members.find(m => m.name === filterMember)?.lastReadSeq
           : members.find(m => m.role === 'coordinator')?.lastReadSeq)}
         emptyHint={filtering
-          ? <>No messages match. <button type="button" className="sw-link-btn" onClick={() => { setFilterMember(null); setSearch('') }}>Clear filters</button></>
-          : <>The board is quiet. Post below and <code>@mention</code> a member to wake them.</>}
+          ? <>{t('board.emptyFiltered')} <button type="button" className="sw-link-btn" onClick={() => { setFilterMember(null); setSearch('') }}>{t('board.clearFilters')}</button></>
+          : <>{t('board.emptyQuiet')}</>}
+        t={t}
       />
 
-      <Composer ref={composerRef} sessionId={sessionId} members={composerMembers} onSend={handleSend} />
+      <Composer ref={composerRef} sessionId={sessionId} members={composerMembers} onSend={handleSend} t={t} />
     </div>
   )
 }

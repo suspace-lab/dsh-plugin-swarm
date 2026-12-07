@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import type { SwarmModelOption, SwarmWorkspaceMode } from '../shared/types.ts'
+import { fallbackTranslate, type SwarmLocaleKey, type SwarmTranslate } from './locales.ts'
 import { Icon, workerNameError } from './ui.tsx'
 
 export interface AddWorkerRequest {
@@ -18,16 +19,21 @@ export interface AddWorkerSheetProps {
   readonly busy: boolean
   readonly onSubmit: (req: AddWorkerRequest) => Promise<boolean>
   readonly onClose: () => void
+  readonly t?: SwarmTranslate
 }
 
-const WORKSPACES: ReadonlyArray<{ readonly value: SwarmWorkspaceMode; readonly label: string; readonly hint: string }> = [
-  { value: 'inherit', label: 'Inherit', hint: 'Shares the current directory — best for research & review' },
-  { value: 'share', label: 'Worktree', hint: 'Own git worktree + branch — parallel edits without conflicts' },
-  { value: 'branch', label: 'Clone', hint: 'Fully isolated local git clone' },
+const WORKSPACES: ReadonlyArray<{
+  readonly value: SwarmWorkspaceMode
+  readonly labelKey: SwarmLocaleKey
+  readonly hintKey: SwarmLocaleKey
+}> = [
+  { value: 'inherit', labelKey: 'add.wsInherit', hintKey: 'add.wsInheritHint' },
+  { value: 'share', labelKey: 'add.wsShare', hintKey: 'add.wsShareHint' },
+  { value: 'branch', labelKey: 'add.wsBranch', hintKey: 'add.wsBranchHint' },
 ]
 
 export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
-  const { models, forkable, remainingSlots, busy, onSubmit, onClose } = props
+  const { models, forkable, remainingSlots, busy, onSubmit, onClose, t = fallbackTranslate } = props
   const [name, setName] = useState('')
   const [brief, setBrief] = useState('')
   const [workspace, setWorkspace] = useState<SwarmWorkspaceMode>('inherit')
@@ -55,11 +61,15 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
     if (ok) onClose()
   }
 
-  const wsHint = WORKSPACES.find(w => w.value === workspace)?.hint
+  const wsEntry = WORKSPACES.find(w => w.value === workspace)
+  const wsHint = wsEntry ? t(wsEntry.hintKey) : undefined
 
   return (
     <form
       className="sw-sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="sw-add-worker-title"
       onSubmit={e => { e.preventDefault(); void submit() }}
       onKeyDown={e => {
         if (e.key === 'Escape') { e.preventDefault(); onClose() }
@@ -67,16 +77,16 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
       }}
     >
       <div className="sw-sheet-head">
-        <span className="sw-sheet-title">New worker</span>
-        <span className="sw-muted">{remainingSlots} slot{remainingSlots === 1 ? '' : 's'} left</span>
-        <button type="button" className="sw-icon-btn" onClick={onClose} aria-label="Close">
+        <span id="sw-add-worker-title" className="sw-sheet-title">{t('add.title')}</span>
+        <span className="sw-muted">{t('add.slotsLeft', { count: remainingSlots })}</span>
+        <button type="button" className="sw-icon-btn" onClick={onClose} aria-label={t('board.close')}>
           <Icon.X />
         </button>
       </div>
 
       <div className="sw-field-row">
         <label className="sw-field" style={{ flex: 1 }}>
-          <span className="sw-label">Name</span>
+          <span className="sw-label">{t('add.name')}</span>
           <input
             ref={nameRef}
             className="sw-input"
@@ -89,7 +99,7 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
           />
         </label>
         <label className="sw-field" style={{ width: 64 }}>
-          <span className="sw-label">Copies</span>
+          <span className="sw-label">{t('add.copies')}</span>
           <input
             className="sw-input"
             type="number"
@@ -103,13 +113,13 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
       </div>
       {(nameErr || tooMany || copies > 1) && (
         <div className={nameErr || tooMany ? 'sw-field-error' : 'sw-field-help'}>
-          {nameErr ?? (tooMany ? `Only ${remainingSlots} slot(s) available` : `Creates ${name || 'name'}-1 … ${name || 'name'}-${copies}`)}
+          {nameErr ?? (tooMany ? t('add.tooMany', { count: remainingSlots }) : t('add.copiesHint', { name: name || 'name', count: copies }))}
         </div>
       )}
 
       <div className="sw-field">
-        <span className="sw-label">Workspace</span>
-        <div className="sw-segmented" role="radiogroup">
+        <span className="sw-label">{t('add.workspace')}</span>
+        <div className="sw-segmented" role="radiogroup" aria-label={t('add.workspace')}>
           {WORKSPACES.map(w => (
             <button
               key={w.value}
@@ -120,7 +130,7 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
               data-active={workspace === w.value ? 'true' : undefined}
               onClick={() => { setWorkspace(w.value) }}
             >
-              {w.label}
+              {t(w.labelKey)}
             </button>
           ))}
         </div>
@@ -129,37 +139,37 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
 
       <div className="sw-field-row">
         <label className="sw-field" style={{ flex: 1, minWidth: 0 }}>
-          <span className="sw-label">Model</span>
+          <span className="sw-label">{t('add.model')}</span>
           <select className="sw-input" value={model} onChange={e => { setModel(e.target.value) }}>
-            <option value="">Same as coordinator</option>
+            <option value="">{t('add.modelDefault')}</option>
             {models.map(m => <option key={m.display} value={m.display}>{m.display}</option>)}
           </select>
         </label>
         <label className="sw-field" style={{ flex: 1, minWidth: 0 }}>
-          <span className="sw-label">Context</span>
+          <span className="sw-label">{t('add.context')}</span>
           <select className="sw-input" value={fork} onChange={e => { setFork(e.target.value) }}>
-            <option value="">Fresh</option>
-            {forkable.map(n => <option key={n} value={n}>Fork @{n}</option>)}
+            <option value="">{t('add.contextFresh')}</option>
+            {forkable.map(n => <option key={n} value={n}>{t('add.contextFork', { name: n })}</option>)}
           </select>
         </label>
       </div>
 
       <label className="sw-field">
-        <span className="sw-label">Brief <span className="sw-muted">(public)</span></span>
+        <span className="sw-label">{t('add.brief')} <span className="sw-muted">{t('add.briefPublic')}</span></span>
         <textarea
           className="sw-input sw-textarea"
-          placeholder="What this worker owns and what “done” looks like…"
+          placeholder={t('add.briefPlaceholder')}
           value={brief}
           onChange={e => { setBrief(e.target.value) }}
         />
       </label>
 
       <div className="sw-sheet-foot">
-        <span className="sw-muted sw-small"><kbd>⌘ Enter</kbd> to spawn</span>
+        <span className="sw-muted sw-small"><kbd>⌘ Enter</kbd> {t('add.spawnHint')}</span>
         <div style={{ display: 'flex', gap: 6 }}>
-          <button type="button" className="sw-btn" onClick={onClose}>Cancel</button>
+          <button type="button" className="sw-btn" onClick={onClose}>{t('add.cancel')}</button>
           <button type="submit" className="sw-btn sw-btn-primary" disabled={!valid || busy}>
-            {busy ? 'Spawning…' : copies > 1 ? `Spawn ${copies}` : 'Spawn'}
+            {busy ? t('add.spawning') : copies > 1 ? t('add.spawnMany', { count: copies }) : t('add.spawn')}
           </button>
         </div>
       </div>

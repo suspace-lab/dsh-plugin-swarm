@@ -1,6 +1,7 @@
 import React, { memo, useEffect, useState } from 'react'
-import type { SwarmMemberView, SwarmModelOption } from '../shared/types.ts'
-import { Avatar, Icon, STATE_LABEL, cx } from './ui.tsx'
+import type { SwarmMemberState, SwarmMemberView, SwarmModelOption } from '../shared/types.ts'
+import { fallbackTranslate, type SwarmLocaleKey, type SwarmTranslate } from './locales.ts'
+import { Avatar, Icon, cx } from './ui.tsx'
 
 export interface MemberRosterProps {
   readonly members: readonly SwarmMemberView[]
@@ -16,9 +17,16 @@ export interface MemberRosterProps {
   readonly onKill: (name: string) => void
   readonly onPruneDone: () => void
   readonly onInterrupt: (name: string) => void
+  readonly t?: SwarmTranslate
 }
 
 const STATE_ORDER: Record<string, number> = { working: 0, waiting: 1, stopped: 2, killed: 3 }
+const STATE_LOCALE_KEY: Record<SwarmMemberState, SwarmLocaleKey> = {
+  working: 'state.working',
+  waiting: 'state.waiting',
+  stopped: 'state.stopped',
+  killed: 'state.killed',
+}
 
 function shortModel(label: string): string {
   const tail = label.split('/').pop() ?? label
@@ -42,10 +50,11 @@ interface RowProps {
   readonly onResume: (name: string) => void
   readonly onKill: (name: string) => void
   readonly onInterrupt: (name: string) => void
+  readonly t: SwarmTranslate
 }
 
 const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
-  const { member: m, models, selected, pending, onFilter, onMention, onModel, onResume, onKill, onInterrupt } = props
+  const { member: m, models, selected, pending, onFilter, onMention, onModel, onResume, onKill, onInterrupt, t } = props
   const [confirmKill, setConfirmKill] = useState(false)
   const killed = m.state === 'killed'
   const failed = !killed && m.phase === 'failed'
@@ -55,69 +64,73 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
 
   useEffect(() => {
     if (!confirmKill) return
-    const t = setTimeout(() => { setConfirmKill(false) }, 3000)
-    return () => { clearTimeout(t) }
+    const tmr = setTimeout(() => { setConfirmKill(false) }, 3000)
+    return () => { clearTimeout(tmr) }
   }, [confirmKill])
-
-  const stop = (e: React.SyntheticEvent): void => { e.stopPropagation() }
 
   return (
     <div
+      role="listitem"
       className={cx('sw-member', selected && 'is-selected', pending && 'is-pending')}
       data-state={m.state}
-      role="button"
-      tabIndex={0}
-      aria-pressed={selected}
-      title={selected ? 'Show all messages' : `Show messages from/to @${m.name}`}
-      onClick={() => { onFilter(selected ? null : m.name) }}
-      onKeyDown={e => {
-        if (e.target !== e.currentTarget) return
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onFilter(selected ? null : m.name) }
-      }}
     >
-      <Avatar name={m.name} role={m.role} state={m.state} size={28} />
-      <div className="sw-member-meta">
-        <div className="sw-member-line">
-          <span className="sw-member-name">{m.name}</span>
-          {m.role === 'coordinator' && <span className="sw-tag sw-tag-accent">lead</span>}
-          {failed && (
-            <span className="sw-tag sw-tag-danger" title={m.lastError ?? m.lastStopReason ?? 'Stopped abnormally'}>
-              failed
-            </span>
-          )}
-          {done && (
-            <span className="sw-tag sw-tag-ok" title={`Reported [done] at #${m.doneSeq}`}>
-              done
-            </span>
-          )}
-          <span className="sw-state-text" data-state={m.state}>{STATE_LABEL[m.state]}</span>
+      <button
+        type="button"
+        className="sw-member-select"
+        aria-pressed={selected}
+        title={selected ? t('roster.filterAll') : t('roster.filterMember', { name: m.name })}
+        onClick={() => { onFilter(selected ? null : m.name) }}
+      >
+        <Avatar name={m.name} role={m.role} state={m.state} size={28} />
+        <div className="sw-member-meta">
+          <div className="sw-member-line">
+            <span className="sw-member-name">{m.name}</span>
+            {m.role === 'coordinator' && <span className="sw-tag sw-tag-accent">{t('roster.lead')}</span>}
+            {failed && (
+              <span className="sw-tag sw-tag-danger" title={m.lastError ?? m.lastStopReason ?? t('roster.failed')}>
+                {t('roster.failed')}
+              </span>
+            )}
+            {done && (
+              <span className="sw-tag sw-tag-ok" title={t('roster.doneTitle', { seq: m.doneSeq! })}>
+                {t('roster.done')}
+              </span>
+            )}
+            <span className="sw-state-text" data-state={m.state}>{t(STATE_LOCALE_KEY[m.state])}</span>
+          </div>
+          <div className="sw-member-sub">
+            <span className="sw-meta-item" title={m.modelLabel}><Icon.Cpu size={11} />{shortModel(m.modelLabel)}</span>
+            <span className="sw-meta-item" title={m.workspacePath ?? m.workspaceMode}><Icon.Branch size={11} />{workspaceLabel(m)}</span>
+          </div>
         </div>
-        <div className="sw-member-sub">
-          <span className="sw-meta-item" title={m.modelLabel}><Icon.Cpu size={11} />{shortModel(m.modelLabel)}</span>
-          <span className="sw-meta-item" title={m.workspacePath ?? m.workspaceMode}><Icon.Branch size={11} />{workspaceLabel(m)}</span>
-        </div>
-      </div>
+      </button>
 
       {unread > 0 && !killed && (
-        <span className="sw-unread" title={`${unread} unread on the board`}>{unread > 99 ? '99+' : unread}</span>
+        <span className="sw-unread" title={t('roster.unreadTitle', { count: unread })}>{unread > 99 ? '99+' : unread}</span>
       )}
 
       {!killed && (
-        <div className="sw-member-actions" onClick={stop} onKeyDown={stop}>
-          <button type="button" className="sw-icon-btn" title={`Mention @${m.name}`} onClick={() => { onMention(m.name) }}>
+        <div className="sw-member-actions">
+          <button
+            type="button"
+            className="sw-icon-btn"
+            title={t('roster.mention', { name: m.name })}
+            aria-label={t('roster.mention', { name: m.name })}
+            onClick={() => { onMention(m.name) }}
+          >
             <Icon.At />
           </button>
           {models.length > 0 && (
             <label
               className={cx('sw-icon-btn sw-select-btn', m.state === 'working' && 'is-disabled')}
-              title={m.state === 'working' ? 'Model can be switched once this member is idle' : 'Hot-switch model (keeps history)'}
+              title={m.state === 'working' ? t('roster.modelWorking') : t('roster.modelSwitch')}
             >
               <Icon.Cpu />
               <select
                 value={m.modelLabel}
                 disabled={pending || m.state === 'working'}
                 onChange={e => { onModel(m, e.target.value) }}
-                aria-label={`Model for @${m.name}`}
+                aria-label={t('roster.modelFor', { name: m.name })}
               >
                 {!models.some(o => o.display === m.modelLabel) && <option value={m.modelLabel}>{m.modelLabel}</option>}
                 {models.map(o => <option key={o.display} value={o.display}>{o.display}</option>)}
@@ -128,7 +141,10 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
             <button
               type="button"
               className="sw-icon-btn"
-              title={failed ? `Resume @${m.name} in place (${m.lastError ?? m.lastStopReason ?? 'failed'})` : `Resume stopped @${m.name} in place`}
+              title={failed
+                ? t('roster.resumeFailed', { name: m.name, detail: m.lastError ?? m.lastStopReason ?? t('roster.failed') })
+                : t('roster.resumeStopped', { name: m.name })}
+              aria-label={t('roster.resumeStopped', { name: m.name })}
               disabled={pending}
               onClick={() => { onResume(m.name) }}
             >
@@ -136,7 +152,14 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
             </button>
           )}
           {m.state === 'working' && (
-            <button type="button" className="sw-icon-btn" title="Stop current turn" disabled={pending} onClick={() => { onInterrupt(m.name) }}>
+            <button
+              type="button"
+              className="sw-icon-btn"
+              title={t('roster.stopTurn')}
+              aria-label={t('roster.stopTurn')}
+              disabled={pending}
+              onClick={() => { onInterrupt(m.name) }}
+            >
               <Icon.Stop />
             </button>
           )}
@@ -148,13 +171,14 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
                 disabled={pending}
                 onClick={() => { setConfirmKill(false); onKill(m.name) }}
               >
-                Kill?
+                {t('roster.killConfirm')}
               </button>
             ) : (
               <button
                 type="button"
                 className="sw-icon-btn sw-icon-danger"
-                title="Kill worker permanently (removes its isolated workspace)"
+                title={t('roster.killTitle')}
+                aria-label={t('roster.killTitle')}
                 disabled={pending}
                 onClick={() => { setConfirmKill(true) }}
               >
@@ -169,7 +193,7 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
 })
 
 export function MemberRoster(props: MemberRosterProps): React.ReactElement {
-  const { members, collapsed, onToggleCollapsed, filter, pending } = props
+  const { members, collapsed, onToggleCollapsed, filter, pending, t = fallbackTranslate } = props
   const [showKilled, setShowKilled] = useState(false)
 
   const live = members.filter(m => m.state !== 'killed')
@@ -185,7 +209,7 @@ export function MemberRoster(props: MemberRosterProps): React.ReactElement {
     <section className="sw-section" data-collapsed={collapsed ? 'true' : undefined}>
       <button type="button" className="sw-section-head" onClick={onToggleCollapsed} aria-expanded={!collapsed}>
         <Icon.Chevron className="sw-chevron" size={12} />
-        <span>Members</span>
+        <span>{t('roster.members')}</span>
         <span className="sw-count">{live.length}</span>
         {collapsed && (
           <span className="sw-avatar-stack">
@@ -194,7 +218,7 @@ export function MemberRoster(props: MemberRosterProps): React.ReactElement {
         )}
       </button>
       {!collapsed && (
-        <div className="sw-roster">
+        <div className="sw-roster" role="list" aria-label={t('roster.members')}>
           {shown.map(m => (
             <MemberRow
               key={m.name}
@@ -208,6 +232,7 @@ export function MemberRoster(props: MemberRosterProps): React.ReactElement {
               onResume={props.onResume}
               onKill={props.onKill}
               onInterrupt={props.onInterrupt}
+              t={t}
             />
           ))}
           {(killed.length > 0 || doneCount > 0) && (
@@ -217,15 +242,15 @@ export function MemberRoster(props: MemberRosterProps): React.ReactElement {
                   type="button"
                   className="sw-link-btn"
                   disabled={pending.has('prune-done')}
-                  title="Retire finished [done] workers with clean workspaces to free slots"
+                  title={t('roster.pruneDoneTitle')}
                   onClick={props.onPruneDone}
                 >
-                  Prune {doneCount} done
+                  {t('roster.pruneDone', { count: doneCount })}
                 </button>
               )}
               {killed.length > 0 && (
                 <button type="button" className="sw-link-btn" onClick={() => { setShowKilled(v => !v) }}>
-                  {showKilled ? 'Hide' : 'Show'} {killed.length} killed
+                  {showKilled ? t('roster.hideKilled', { count: killed.length }) : t('roster.showKilled', { count: killed.length })}
                 </button>
               )}
             </div>

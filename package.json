@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-swarm",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Antigravity-style multi-agent Swarm plugin for DeepSeek Harness (DSH): shared message board, @mention routing, git worktree isolation, hot model switching, and Desktop/WebUI board panel.",
   "license": "MIT",
   "repository": {
@@ -24,6 +24,7 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
@@ -31,6 +32,8 @@
     "lib/index.js.map",
     "lib/client.js",
     "lib/client.js.map",
+    "locale/*.json",
+    "scripts/repair-session-swarm-events.mjs",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -46,8 +49,7 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-sidebar-right",
-        "@deepseek-ai/dsh-client-ui-session"
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
       ]
     }
   },

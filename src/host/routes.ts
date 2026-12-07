@@ -9,6 +9,7 @@ import type {
   SwarmHttpResponse,
 } from '../shared/types.ts'
 import type { SwarmService } from './service.ts'
+import { SwarmPersistenceError } from './store.ts'
 
 export const SWARM_STATE_PATH = '/api/swarm.state'
 export const SWARM_MESSAGES_PATH = '/api/swarm.messages'
@@ -26,11 +27,21 @@ function parsePositiveIntParam(raw: string | null): number | undefined {
   return Number.isInteger(n) && n >= 1 ? n : undefined
 }
 
-function jsonResponse<T>(body: SwarmHttpResponse<T>, status = 200): Response {
+function jsonResponse<T>(
+  body: SwarmHttpResponse<T>,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   return Response.json(body, {
     status,
-    headers: { 'cache-control': 'no-store' },
+    headers: { 'cache-control': 'no-store', ...extraHeaders },
   })
+}
+
+function stripEtagQuotes(raw: string | null): string | undefined {
+  if (!raw) return undefined
+  const trimmed = raw.trim().replace(/^W\//, '').replace(/^"|"$/g, '').trim()
+  return trimmed || undefined
 }
 
 export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): void {
@@ -46,11 +57,16 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => {
+        if (request.signal?.aborted || lifetime.signal.aborted) {
+          return jsonResponse({ ok: false, error: 'Request aborted.' }, 499)
+        }
         try {
           const url = new URL(request.url)
           const sessionId = url.searchParams.get('sessionId')?.trim()
           const includeModels = url.searchParams.get('includeModels') === '1'
-          const etag = url.searchParams.get('etag')?.trim() || undefined
+          const queryEtag = url.searchParams.get('etag')?.trim() || undefined
+          const headerEtag = stripEtagQuotes(request.headers.get('if-none-match'))
+          const etag = queryEtag ?? headerEtag
           const since = parseNonNegativeIntParam(url.searchParams.get('since'))
           const known = parseNonNegativeIntParam(url.searchParams.get('known'))
           const tail = parsePositiveIntParam(url.searchParams.get('tail'))
@@ -69,9 +85,18 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
             ...(known !== undefined ? { known } : {}),
             ...(tail !== undefined ? { tail } : {}),
           })
-          return jsonResponse({ ok: true, data: payload })
+          // If client sent standard If-None-Match (without query etag), reply 304 Not Modified.
+          if ('unchanged' in payload && !queryEtag && headerEtag) {
+            return new Response(null, {
+              status: 304,
+              headers: { 'cache-control': 'no-store', etag: `"${payload.etag}"` },
+            })
+          }
+          const responseEtag = 'etag' in payload && payload.etag ? { etag: `"${payload.etag}"` } : undefined
+          return jsonResponse({ ok: true, data: payload }, 200, responseEtag)
         } catch (error) {
-          return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500)
+          const status = error instanceof URIError ? 400 : 500
+          return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, status)
         }
       },
     }), 'dsh-plugin-swarm: state route')
@@ -81,6 +106,9 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => {
+        if (request.signal?.aborted || lifetime.signal.aborted) {
+          return jsonResponse({ ok: false, error: 'Request aborted.' }, 499)
+        }
         try {
           const url = new URL(request.url)
           const sessionId = url.searchParams.get('sessionId')?.trim()
@@ -102,7 +130,8 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
           })
           return jsonResponse({ ok: true, data: page })
         } catch (error) {
-          return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500)
+          const status = error instanceof URIError ? 400 : 500
+          return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, status)
         }
       },
     }), 'dsh-plugin-swarm: messages route')
@@ -113,8 +142,13 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
       requestBody: 'buffered',
       fetch: async (request) => {
         try {
-          const payload = (await request.json()) as Partial<SwarmHttpActionRequest>
-          if (!payload || typeof payload.sessionId !== 'string' || !payload.sessionId.trim()) {
+          let payload: Partial<SwarmHttpActionRequest>
+          try {
+            payload = (await request.json()) as Partial<SwarmHttpActionRequest>
+          } catch {
+            return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400)
+          }
+          if (!payload || typeof payload !== 'object' || typeof payload.sessionId !== 'string' || !payload.sessionId.trim()) {
             return jsonResponse({ ok: false, error: 'Missing `sessionId`.' }, 400)
           }
           const agent = connCtx.agents.get(payload.sessionId.trim())
@@ -222,7 +256,8 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
               return jsonResponse({ ok: false, error: `Unknown action "${String((payload as { action?: unknown }).action)}".` }, 400)
           }
         } catch (error) {
-          return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 400)
+          const status = error instanceof SwarmPersistenceError ? 500 : 400
+          return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, status)
         }
       },
     }), 'dsh-plugin-swarm: action route')

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Swarm 多智能体协作看板",
+    "description": "基于共享消息看板、@mention 唤醒、Git Worktree 隔离与模型热切换的多智能体协同插件。"
+  }
+}

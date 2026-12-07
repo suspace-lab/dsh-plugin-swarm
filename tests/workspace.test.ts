@@ -192,4 +192,96 @@ describe('workspace isolation manager', () => {
 
     await cleanupWorkerWorkspace({ mode: 'share', workspacePath: shared.workspacePath, baseCwd: repo })
   })
+
+  it('cleanupOrphanWorkspaces skips dirty/unmerged share & branch orphans by default unless force: true', async () => {
+    const repo = await initTempGitRepo()
+    const wsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-ws-'))
+    dirsToClean.push(repo, wsRoot)
+
+    const cleanOrphan = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-safe-clean',
+      workerName: 'clean-dev',
+      workspaceRootDir: wsRoot,
+    })
+    const dirtyShare = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-safe-clean',
+      workerName: 'dirty-dev',
+      workspaceRootDir: wsRoot,
+    })
+    const unmergedBranch = await provisionWorkerWorkspace({
+      mode: 'branch',
+      baseCwd: repo,
+      sessionId: 'sess-safe-clean',
+      workerName: 'clone-dev',
+      workspaceRootDir: wsRoot,
+    })
+
+    await writeFile(join(dirtyShare.workspacePath, 'wip.txt'), 'uncommitted\n', 'utf8')
+    await writeFile(join(unmergedBranch.workspacePath, 'feature.txt'), 'committed-not-merged\n', 'utf8')
+    await execFileAsync('git', ['add', 'feature.txt'], { cwd: unmergedBranch.workspacePath })
+    await execFileAsync('git', ['commit', '-m', 'unmerged clone commit'], { cwd: unmergedBranch.workspacePath })
+
+    // Safe default: removes only the clean orphan and skips both dirty/unmerged workspaces
+    const safeResult = await cleanupOrphanWorkspaces({
+      sessionId: 'sess-safe-clean',
+      baseCwd: repo,
+      activeWorkspacePaths: new Set(),
+      workspaceRootDir: wsRoot,
+    })
+    expect(safeResult.removed).toHaveLength(1)
+    expect(safeResult.skipped).toHaveLength(2)
+    expect(safeResult.failed).toEqual([])
+    expect(existsSync(cleanOrphan.workspacePath)).toBe(false)
+    expect(existsSync(dirtyShare.workspacePath)).toBe(true)
+    expect(existsSync(unmergedBranch.workspacePath)).toBe(true)
+
+    // Non-force cleanupWorkerWorkspace also refuses dirty worktree
+    const refused = await cleanupWorkerWorkspace({
+      mode: 'share',
+      workspacePath: dirtyShare.workspacePath,
+      baseCwd: repo,
+      force: false,
+    })
+    expect(refused).toBe(false)
+    expect(existsSync(dirtyShare.workspacePath)).toBe(true)
+
+    // Explicit force: true removes both remaining orphans
+    const forcedResult = await cleanupOrphanWorkspaces({
+      sessionId: 'sess-safe-clean',
+      baseCwd: repo,
+      activeWorkspacePaths: new Set(),
+      workspaceRootDir: wsRoot,
+      force: true,
+    })
+    expect(forcedResult.removed).toHaveLength(2)
+    expect(forcedResult.skipped).toEqual([])
+    expect(existsSync(dirtyShare.workspacePath)).toBe(false)
+    expect(existsSync(unmergedBranch.workspacePath)).toBe(false)
+  })
+
+  it('rejects path-traversal or flag-like worker names directly in provisionWorkerWorkspace', async () => {
+    const repo = await initTempGitRepo()
+    const wsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-ws-'))
+    dirsToClean.push(repo, wsRoot)
+
+    await expect(provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-sec',
+      workerName: '../escape',
+      workspaceRootDir: wsRoot,
+    })).rejects.toThrow(/Invalid worker name/)
+
+    await expect(provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-sec',
+      workerName: '--upload-pack=bad',
+      workspaceRootDir: wsRoot,
+    })).rejects.toThrow(/Invalid worker name/)
+  })
 })
