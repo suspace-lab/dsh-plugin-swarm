@@ -13,11 +13,16 @@ const CSS_TEXT = `
   --sw-accent-fg: #fff;
   --sw-accent-soft: color-mix(in srgb, var(--sw-accent) 13%, transparent);
   --sw-accent-line: color-mix(in srgb, var(--sw-accent) 38%, transparent);
-  --sw-fg: var(--color-text-primary, currentColor);
+  --sw-fg: var(--color-text-primary, var(--dsw-alias-label-primary, currentColor));
   --sw-muted: var(--color-text-secondary, color-mix(in srgb, currentColor 58%, transparent));
   --sw-faint: var(--color-text-tertiary, color-mix(in srgb, currentColor 50%, transparent));
-  --sw-bg: var(--color-bg-primary, transparent);
-  --sw-elev: var(--color-bg-elevated, var(--color-bg-secondary, Canvas));
+  --sw-bg: var(--color-bg-primary, var(--dsw-alias-bg-layer-1, transparent));
+  /* DSH theme tokens first; never fall back to the UA Canvas colour, which is white in a
+     dark host that does not declare color-scheme. */
+  --sw-elev: var(--color-bg-elevated, var(--color-bg-secondary, var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, color-mix(in srgb, currentColor 6%, transparent)))));
+  /* Floating surfaces (menus, sheets) must be opaque: layer the elevated tint over a solid base. */
+  --sw-base: var(--dsw-alias-bg-layer-1, var(--color-bg-primary, Canvas));
+  --sw-popover: var(--color-bg-elevated, var(--dsw-alias-bg-layer-2, color-mix(in srgb, currentColor 7%, var(--sw-base))));
   --sw-surface: color-mix(in srgb, currentColor 4%, transparent);
   --sw-hover: color-mix(in srgb, currentColor 7%, transparent);
   --sw-active: color-mix(in srgb, currentColor 11%, transparent);
@@ -38,14 +43,30 @@ const CSS_TEXT = `
   position: relative;
   display: flex;
   flex-direction: column;
+  /* Always fill a bounded parent; .sw-feed is the only scroller.
+     - Right sidebar pane: the tab body is a definite-height flex column.
+     - conversation.view: the root carries data-conversation-composer-overlay,
+       so the host turns its view area into a bounded, non-scrolling box
+       (same contract as the built-in Trajectory view). */
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  width: 100%;
   height: 100%;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
   font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--sw-fg);
   background: var(--sw-bg);
   -webkit-font-smoothing: antialiased;
+}
+/* In conversation.view the host composer floats over the bottom band
+   (--dsh-composer-height is published by the shell); keep the board's own
+   composer above it. Undefined elsewhere, so the sidebar pane gets 0. */
+.sw-root[data-sw-variant="view"] {
+  padding-bottom: var(--dsh-composer-height, 0px);
 }
 .sw-root *, .sw-root *::before, .sw-root *::after { box-sizing: border-box; }
 .sw-root button { font: inherit; color: inherit; }
@@ -270,7 +291,7 @@ const CSS_TEXT = `
   padding: 10px 12px 12px;
   border-radius: var(--sw-radius);
   border: 1px solid var(--sw-border);
-  background: var(--sw-elev);
+  background: var(--sw-popover);
   box-shadow: 0 12px 32px -12px rgba(0, 0, 0, .4);
   animation: sw-in 180ms var(--sw-ease);
 }
@@ -557,7 +578,12 @@ const CSS_TEXT = `
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  /* No overscroll-behavior: contain — when the board is laid out by an
+     auto-height ancestor the feed itself has no scroll range, and contain
+     on a scroll container with nothing to scroll would swallow the wheel
+     gesture before it reaches the ancestor that can scroll (the reported
+     "wheel does nothing, drag the right scrollbar works" bug). With the
+     bounded height above the feed really scrolls, so chaining is moot. */
   padding: 2px 0 10px;
   scrollbar-width: thin;
 }
@@ -673,7 +699,7 @@ const CSS_TEXT = `
 .sw-jump {
   position: absolute;
   left: 50%;
-  bottom: 10px;
+  bottom: 18px;
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
@@ -694,63 +720,122 @@ const CSS_TEXT = `
 /* ---------------- Composer ---------------- */
 .sw-composer {
   position: relative;
-  padding: 8px 12px 10px;
-  border-top: 1px solid var(--sw-border);
+  container-type: inline-size;
+  padding: 6px 12px 12px;
   flex-shrink: 0;
+  /* Soft fade instead of a hard rule: the feed dissolves into the composer. */
+  background: linear-gradient(to bottom, transparent, var(--sw-bg) 14px);
+  margin-top: -10px;
+  padding-top: 16px;
+  z-index: 1;
+}
+.sw-root[data-sw-variant="view"] .sw-composer {
+  /* Line up with the host composer card below it. */
+  width: 100%;
+  max-width: var(--dsh-composer-card-max-width, none);
+  align-self: center;
 }
 .sw-composer-box {
   display: flex;
-  align-items: flex-end;
-  gap: 6px;
-  padding: 5px 5px 5px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--sw-border-strong);
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 8px 6px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--sw-border);
   background: var(--sw-elev);
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, .06),
+    0 6px 20px -12px rgba(0, 0, 0, .35);
+  cursor: text;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
 }
-.sw-composer-box:focus-within { border-color: var(--sw-accent); box-shadow: 0 0 0 3px var(--sw-accent-soft); }
-.sw-composer-box.is-sending { opacity: .75; }
+.sw-composer-box:hover { border-color: var(--sw-border-strong); }
+.sw-composer-box:focus-within {
+  border-color: var(--sw-accent-line);
+  box-shadow:
+    0 0 0 3px var(--sw-accent-soft),
+    0 8px 24px -12px color-mix(in srgb, var(--sw-accent) 45%, transparent);
+}
+.sw-composer-box.is-sending { opacity: .8; }
 .sw-composer-input {
-  flex: 1;
-  min-width: 0;
+  width: 100%;
   min-height: 22px;
   max-height: 168px;
-  padding: 2px 0;
+  padding: 0 4px 0 0;
   border: 0;
   outline: none;
   resize: none;
   background: transparent;
   color: var(--sw-fg);
   font: inherit;
-  font-size: 12.5px;
-  line-height: 18px;
+  font-size: 13px;
+  line-height: 20px;
+  scrollbar-width: thin;
 }
 .sw-composer-input::placeholder, .sw-search input::placeholder, .sw-input::placeholder { color: var(--sw-faint); }
-.sw-send {
+.sw-composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: -5px;
+}
+.sw-composer-tool {
   appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 26px;
   height: 26px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--sw-muted) !important;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.sw-composer-tool:hover { background: var(--sw-hover); color: var(--sw-accent) !important; }
+.sw-composer-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--sw-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+.sw-composer-box:focus-within .sw-composer-hint { opacity: 1; }
+.sw-composer-hint kbd { padding: 0 3px; font-size: 10px; }
+.sw-dot { margin: 0 3px; }
+@container (max-width: 260px) { .sw-composer-hint { visibility: hidden; } }
+.sw-send {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
   flex-shrink: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: 50%;
   background: var(--sw-accent);
   color: var(--sw-accent-fg) !important;
   cursor: pointer;
-  transition: opacity 120ms ease, transform 80ms ease, background 120ms ease;
+  box-shadow: 0 2px 8px -2px color-mix(in srgb, var(--sw-accent) 60%, transparent);
+  transition: background 140ms ease, transform 80ms ease, box-shadow 140ms ease, color 140ms ease;
 }
-.sw-send:hover:not(:disabled) { background: color-mix(in srgb, var(--sw-accent) 88%, black); }
-.sw-send:active:not(:disabled) { transform: scale(.94); }
-.sw-send:disabled { background: var(--sw-active); color: var(--sw-faint) !important; cursor: default; }
-.sw-composer-hint {
-  display: flex;
-  gap: 10px;
-  margin-top: 5px;
-  padding-left: 2px;
-  font-size: 10.5px;
-  color: var(--sw-muted);
+.sw-send svg { transform: translateX(-.5px); }
+.sw-send:hover:not(:disabled) { background: color-mix(in srgb, var(--sw-accent) 88%, black); transform: translateY(-1px); }
+.sw-send:active:not(:disabled) { transform: scale(.92); }
+.sw-send:disabled { background: var(--sw-active); color: var(--sw-faint) !important; box-shadow: none; cursor: default; }
+.sw-send-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-top-color: currentColor;
+  animation: sw-spin .7s linear infinite;
 }
 .sw-mention-menu {
   position: absolute;
@@ -765,7 +850,7 @@ const CSS_TEXT = `
   overflow-y: auto;
   border-radius: var(--sw-radius);
   border: 1px solid var(--sw-border);
-  background: var(--sw-elev);
+  background: var(--sw-popover);
   box-shadow: 0 10px 30px -10px rgba(0, 0, 0, .35);
   animation: sw-in 120ms var(--sw-ease);
 }

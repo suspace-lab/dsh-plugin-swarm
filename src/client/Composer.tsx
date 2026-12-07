@@ -149,6 +149,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const canSend = draft.trim().length > 0 && !sending
 
+  /** Toolbar "@" button: insert an @ at the caret and open the member picker. */
+  const startMention = (): void => {
+    const ta = taRef.current
+    const caret = ta?.selectionStart ?? draft.length
+    const before = draft.slice(0, caret)
+    const lead = before.length === 0 || /\s$/.test(before) ? '@' : ' @'
+    const next = before + lead + draft.slice(caret)
+    const pos = caret + lead.length
+    setDraft(next)
+    setMentionQuery('')
+    setActiveIdx(0)
+    requestAnimationFrame(() => {
+      taRef.current?.focus()
+      taRef.current?.setSelectionRange(pos, pos)
+    })
+  }
+
   return (
     <div className="sw-composer">
       {candidates.length > 0 && (
@@ -172,12 +189,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           ))}
         </div>
       )}
-      <div className={cx('sw-composer-box', sending && 'is-sending')}>
+      <div
+        className={cx('sw-composer-box', sending && 'is-sending')}
+        onMouseDown={e => {
+          // Clicking the card's padding focuses the editor instead of blurring it.
+          if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains('sw-composer-bar')) {
+            e.preventDefault()
+            taRef.current?.focus()
+          }
+        }}
+      >
         <textarea
           ref={taRef}
           className="sw-composer-input"
           rows={1}
-          placeholder="Message the board…  @ to mention"
+          placeholder="Message the board…"
           value={draft}
           onChange={e => {
             const inputType = (e.nativeEvent as InputEvent).inputType
@@ -193,21 +219,31 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           onBlur={() => { setTimeout(() => { setMentionQuery(null) }, 120) }}
           onKeyDown={onKeyDown}
         />
-        <button
-          type="button"
-          className="sw-send"
-          disabled={!canSend}
-          onClick={() => { void send() }}
-          title="Send (Enter)"
-          aria-label="Send"
-        >
-          <Icon.Send size={14} />
-        </button>
-      </div>
-      <div className="sw-composer-hint">
-        <span><kbd>Enter</kbd> send</span>
-        <span><kbd>⇧ Enter</kbd> newline</span>
-        <span><kbd>@</kbd> mention</span>
+        <div className="sw-composer-bar">
+          <button
+            type="button"
+            className="sw-composer-tool"
+            title="Mention a member"
+            aria-label="Mention a member"
+            onMouseDown={e => { e.preventDefault() }}
+            onClick={startMention}
+          >
+            <Icon.At size={14} />
+          </button>
+          <span className="sw-composer-hint">
+            <kbd>↵</kbd> send <span className="sw-dot">·</span> <kbd>⇧↵</kbd> newline
+          </span>
+          <button
+            type="button"
+            className="sw-send"
+            disabled={!canSend}
+            onClick={() => { void send() }}
+            title="Send (Enter)"
+            aria-label="Send"
+          >
+            {sending ? <span className="sw-send-spinner" /> : <Icon.Send size={13} />}
+          </button>
+        </div>
       </div>
     </div>
   )

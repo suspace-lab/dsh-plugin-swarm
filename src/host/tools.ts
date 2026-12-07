@@ -55,7 +55,6 @@ function asWorkspaceMode(value: unknown): SwarmWorkspaceMode | undefined {
 export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): void {
   const swarmTool: DshToolDefinition = {
     name: 'swarm',
-    environment: 'independent',
     description:
       'Manage the multi-agent Swarm on the shared message board. '
       + 'Actions: '
@@ -248,7 +247,6 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
 
   const swarmPostTool: DshToolDefinition = {
     name: 'swarm_post',
-    environment: 'independent',
     description:
       'Post a public message to the Swarm shared message board. '
       + 'Include `@<member>` (exact name like `@coordinator`, `@worker-1`, shard group prefix like `@coder` for `coder-1..k`, or `@all`) to wake sleeping/waiting members or steer active ones.',
@@ -282,7 +280,6 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
 
   const swarmReadTool: DshToolDefinition = {
     name: 'swarm_read',
-    environment: 'independent',
     description:
       'Read messages from the full append-only Swarm message board, oldest first, and advance your `lastReadSeq` cursor. '
       + 'Pass `since` to read only messages posted after a sequence number, or `seqs` to read specific `#seq` references (ignoring `since` and `limit`). '
@@ -344,7 +341,6 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
 
   const swarmWaitTool: DshToolDefinition = {
     name: 'swarm_wait',
-    environment: 'independent',
     description:
       'Block the current turn until another swarm member posts a relevant message after `since` (instead of polling `swarm({ action: "status" })`). '
       + 'If a matching post already arrived after `since`, returns immediately (`wait_check` prevents lost wakeups). '

@@ -4,7 +4,8 @@
  * Implements Antigravity-style shared message board + @mention dispatch,
  * roster lifecycle (working / waiting / stopped / killed), hierarchical
  * permissions, hot model switching, and git worktree/clone workspace isolation
- * directly on top of DSH's native `ctx.subagents` and `ctx.sessionProjections`.
+ * directly on top of DSH's native `ctx.subagents`, with durable board/roster state
+ * in a plugin-owned storage domain instead of the Session event log.
  */
 
 import { createHash, randomBytes } from 'node:crypto'
@@ -19,7 +20,6 @@ import type {
   DshAgent,
   DshContentBlock,
   DshHostContext,
-  DshProjectionHandle,
   DshSession,
   DshSubagentActivation,
   DshSubagentRunEndInfo,
@@ -38,19 +38,8 @@ import type {
   SwarmWakeMode,
   SwarmWorkspaceMode,
 } from '../shared/types.ts'
-import {
-  createSwarmProjectionDefinition,
-  emptySwarmState,
-  SWARM_EVENT_ACTIVATE,
-  SWARM_EVENT_MEMBER_ADDED,
-  SWARM_EVENT_MEMBER_KILLED,
-  SWARM_EVENT_MEMBER_MODEL,
-  SWARM_EVENT_MEMBER_NUDGED,
-  SWARM_EVENT_MEMBER_READ,
-  SWARM_EVENT_MEMBER_WAIT,
-  SWARM_EVENT_POST,
-  SWARM_EVENT_TITLE,
-} from './projection.ts'
+import { patchMember, upsertMember, withPost } from './state.ts'
+import { SwarmStore } from './store.ts'
 import { cleanupWorkerWorkspace, provisionWorkerWorkspace } from './workspace.ts'
 
 export interface SwarmAddParams {
@@ -125,7 +114,8 @@ export class SwarmService {
   readonly maxBoardPosts: number
   readonly rateLimitPerMinute: number
 
-  private projection: DshProjectionHandle<SwarmStateSnapshot> | undefined
+  /** Durable board/roster state (storage domain, memory fallback). */
+  private readonly store: SwarmStore
   /** Live child activations keyed by child sessionId (used for clean teardown on kill). */
   private readonly activations = new Map<string, DshSubagentActivation>()
   /** Tracks worker sessionIds that explicitly posted during their current turn to avoid duplicate auto-mirrors. */
@@ -149,12 +139,15 @@ export class SwarmService {
     this.defaultForkProvider = config.defaultForkProvider ?? 'fork'
     this.maxBoardPosts = Math.max(20, config.maxBoardPosts ?? 300)
     this.rateLimitPerMinute = Math.max(0, config.rateLimitPerMinute ?? 30)
+    this.store = new SwarmStore(this.maxLiveWorkers)
   }
 
   async init(): Promise<void> {
-    this.projection = await this.ctx.sessionProjections.register(
-      createSwarmProjectionDefinition(this.maxLiveWorkers, this.maxBoardPosts),
-    )
+    await this.store.open(this.ctx)
+    this.ctx.effect(() => () => {
+      this.rejectAllWaiters('Swarm plugin unloaded.')
+      return this.store.close()
+    }, 'dsh-plugin-swarm: store & waiters')
 
     // When a swarm worker finishes a turn without calling `swarm_post`, automatically
     // mirror its final assistant text to the shared board and route any @mentions.
@@ -177,10 +170,17 @@ export class SwarmService {
     }
   }
 
-  /** Read durable Swarm state for a root session. */
+  /** Read the current swarm snapshot for a root session (synchronous, in memory). */
   stateOf(rootSession: DshSession): SwarmStateSnapshot {
-    if (!this.projection) return emptySwarmState(this.maxLiveWorkers)
-    return this.projection.stateOf(rootSession)
+    return this.store.get(rootSession.id)
+  }
+
+  /** Apply one pure snapshot transition for a root agent. */
+  private updateState(
+    root: DshAgent,
+    transition: (state: SwarmStateSnapshot) => SwarmStateSnapshot,
+  ): SwarmStateSnapshot {
+    return this.store.update(root.id, transition)
   }
 
   /** Check whether a swarm is active on the caller's root session. */
@@ -321,7 +321,6 @@ export class SwarmService {
     const maxReturnedSeq = selected.length > 0 ? selected[selected.length - 1]!.seq : 0
     if (state.active && maxReturnedSeq > 0) {
       this.recordMemberRead(root, callerName, maxReturnedSeq)
-      await this.ctx.sessions.flush(root.session)
     }
 
     const updatedState = this.stateOf(root.session)
@@ -365,7 +364,6 @@ export class SwarmService {
     if (alreadyMatching) {
       this.recordMemberRead(root, callerName, head)
       this.recordMemberWait(root, callerName, 'working', since)
-      await this.ctx.sessions.flush(root.session)
       return {
         woken: true,
         immediate: true,
@@ -379,7 +377,6 @@ export class SwarmService {
 
     const wakeMode: SwarmWakeMode = mentionsOnly ? 'mentions' : 'anything'
     this.recordMemberWait(root, callerName, wakeMode, since)
-    await this.ctx.sessions.flush(root.session)
 
     return new Promise<SwarmWaitResult>((resolve, reject) => {
       let bucket = this.waiters.get(root.id)
@@ -391,7 +388,6 @@ export class SwarmService {
       const onAbort = () => {
         waiter.cleanup()
         this.recordMemberWait(root, callerName, 'working')
-        void this.ctx.sessions.flush(root.session).catch(() => undefined)
         const reason = params.signal.reason
         reject(reason instanceof Error ? reason : new Error('Swarm wait aborted.'))
       }
@@ -420,34 +416,40 @@ export class SwarmService {
   /** Activate Swarm on a root session and ensure `coordinator` is on the roster. */
   async activate(root: DshAgent, title?: string): Promise<SwarmView> {
     const state = this.stateOf(root.session)
-    if (!state.active || (title && title.trim() && title.trim() !== state.title)) {
-      root.session.append(SWARM_EVENT_ACTIVATE, {
-        ...(title && title.trim() ? { title: title.trim() } : {}),
+    const nextTitle = title?.trim()
+    const needsHeaderUpdate = !state.active
+      || (Boolean(nextTitle) && nextTitle !== state.title)
+      || state.maxLiveWorkers !== this.maxLiveWorkers
+    const needsCoordinator = !state.members.some(m => m.name === COORDINATOR_NAME)
+
+    if (needsHeaderUpdate || needsCoordinator) {
+      const coordRecord: SwarmMemberRecord | undefined = needsCoordinator
+        ? {
+            name: COORDINATOR_NAME,
+            sessionId: root.id,
+            role: 'coordinator',
+            backend: 'root',
+            ...(this.modelRefOf(root) ? { model: this.modelRefOf(root) } : {}),
+            workspaceMode: 'inherit',
+            workspacePath: this.cwdOf(root),
+            killed: false,
+            createdAt: Date.now(),
+            lastReadSeq: state.posts.length > 0 ? state.posts[state.posts.length - 1]!.seq : 0,
+            lastNudgedSeq: 0,
+            wakeMode: 'mentions',
+          }
+        : undefined
+
+      this.updateState(root, current => ({
+        ...current,
+        active: true,
+        ...(nextTitle ? { title: nextTitle } : {}),
         maxLiveWorkers: this.maxLiveWorkers,
-      })
+        ...(coordRecord && !current.members.some(m => m.name === COORDINATOR_NAME)
+          ? { members: upsertMember(current.members, coordRecord) }
+          : {}),
+      }))
     }
-    const afterActivate = this.stateOf(root.session)
-    if (!afterActivate.members.some(m => m.name === COORDINATOR_NAME)) {
-      const cwd = this.cwdOf(root)
-      const model = this.modelRefOf(root)
-      const head = afterActivate.posts.length > 0 ? afterActivate.posts[afterActivate.posts.length - 1]!.seq : 0
-      const coordRecord: SwarmMemberRecord = {
-        name: COORDINATOR_NAME,
-        sessionId: root.id,
-        role: 'coordinator',
-        backend: 'root',
-        ...(model ? { model } : {}),
-        workspaceMode: 'inherit',
-        workspacePath: cwd,
-        killed: false,
-        createdAt: Date.now(),
-        lastReadSeq: head,
-        lastNudgedSeq: 0,
-        wakeMode: 'mentions',
-      }
-      root.session.append(SWARM_EVENT_MEMBER_ADDED, { member: coordRecord })
-    }
-    await this.ctx.sessions.flush(root.session)
     return this.getView(root)
   }
 
@@ -459,10 +461,7 @@ export class SwarmService {
     }
     const trimmed = title.trim()
     if (!trimmed) throw new Error('Swarm title must not be empty.')
-    await this.activate(root, trimmed)
-    root.session.append(SWARM_EVENT_TITLE, { title: trimmed })
-    await this.ctx.sessions.flush(root.session)
-    return this.getView(root)
+    return this.activate(root, trimmed)
   }
 
   /** List available models across all registered DSH LLM providers. */
@@ -684,11 +683,10 @@ export class SwarmService {
         lastNudgedSeq: 0,
         wakeMode: 'working',
       }
-      root.session.append(SWARM_EVENT_MEMBER_ADDED, { member: record })
+      this.updateState(root, current => ({ ...current, active: true, members: upsertMember(current.members, record) }))
       spawnedRecords.push(record)
     }
 
-    await this.ctx.sessions.flush(root.session)
     const view = await this.getView(root)
     const spawnedSet = new Set(spawnedRecords.map(r => r.name))
     return {
@@ -739,7 +737,6 @@ export class SwarmService {
       mentions,
       kind: options.kind ?? 'message',
     })
-    await this.ctx.sessions.flush(root.session)
 
     // Wake any members currently blocked in `swarm_wait`.
     const wokenByWait = this.notifyWaiters(root, post)
@@ -801,7 +798,6 @@ export class SwarmService {
       }
     }
 
-    await this.ctx.sessions.flush(root.session)
     return { post, dispatched: delivered, view: await this.getView(root) }
   }
 
@@ -865,7 +861,10 @@ export class SwarmService {
       )
     }
 
-    root.session.append(SWARM_EVENT_MEMBER_MODEL, { name: targetName, model: nextModel })
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, targetName, member => ({ ...member, model: nextModel })),
+    }))
     const modelLabel = `${nextModel.provider}/${nextModel.model}`
     const reasonSuffix = params.reason ? ` (${params.reason})` : ''
     this.appendBoardPost(root, {
@@ -875,7 +874,6 @@ export class SwarmService {
       mentions: [targetName],
       kind: 'model-switch',
     })
-    await this.ctx.sessions.flush(root.session)
 
     // Notify the worker about the model switch so it can resume any unfinished work.
     if (target.role === 'worker' && targetName !== callerName) {
@@ -986,7 +984,15 @@ export class SwarmService {
       }
 
       // 4. Persist permanent killed tombstone & announce on board.
-      root.session.append(SWARM_EVENT_MEMBER_KILLED, { name: target.name, killedAt: Date.now() })
+      this.updateState(root, current => ({
+        ...current,
+        members: patchMember(current.members, target.name, member => ({
+          ...member,
+          killed: true,
+          killedAt: Date.now(),
+          wakeMode: 'working',
+        })),
+      }))
       this.appendBoardPost(root, {
         author: 'system',
         authorRole: 'system',
@@ -1000,7 +1006,6 @@ export class SwarmService {
       killedNames.push(target.name)
     }
 
-    await this.ctx.sessions.flush(root.session)
 
     const cleanedWorkspace = hadIsolatedWorkspace && allWorkspacesCleaned
     return {
@@ -1253,6 +1258,16 @@ export class SwarmService {
     return woken
   }
 
+  private rejectAllWaiters(message: string): void {
+    for (const bucket of this.waiters.values()) {
+      for (const waiter of [...bucket]) {
+        waiter.cleanup()
+        waiter.reject(new Error(message))
+      }
+    }
+    this.waiters.clear()
+  }
+
   private rejectWaitersForMember(rootId: string, memberName: string, message: string): void {
     const bucket = this.waiters.get(rootId)
     if (!bucket) return
@@ -1268,7 +1283,13 @@ export class SwarmService {
     const state = this.stateOf(root.session)
     const member = state.members.find(m => m.name === name)
     if (!member || (member.lastReadSeq ?? 0) >= seq) return
-    root.session.append(SWARM_EVENT_MEMBER_READ, { name, seq })
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, member => ({
+        ...member,
+        lastReadSeq: Math.max(member.lastReadSeq ?? 0, seq),
+      })),
+    }))
   }
 
   private recordMemberNudged(root: DshAgent, name: string, seq: number): void {
@@ -1276,15 +1297,24 @@ export class SwarmService {
     const state = this.stateOf(root.session)
     const member = state.members.find(m => m.name === name)
     if (!member || (member.lastNudgedSeq ?? 0) >= seq) return
-    root.session.append(SWARM_EVENT_MEMBER_NUDGED, { name, seq })
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, member => ({
+        ...member,
+        lastNudgedSeq: Math.max(member.lastNudgedSeq ?? 0, seq),
+      })),
+    }))
   }
 
   private recordMemberWait(root: DshAgent, name: string, wakeMode: SwarmWakeMode, waitSince?: number): void {
-    root.session.append(SWARM_EVENT_MEMBER_WAIT, {
-      name,
-      wakeMode,
-      ...(waitSince !== undefined ? { waitSince } : {}),
-    })
+    this.updateState(root, current => ({
+      ...current,
+      members: patchMember(current.members, name, member => ({
+        ...member,
+        wakeMode,
+        ...(waitSince !== undefined ? { waitSince } : {}),
+      })),
+    }))
   }
 
   private recordDirectDelivery(sessionId: string, seq: number): void {
@@ -1334,7 +1364,7 @@ export class SwarmService {
       kind: input.kind,
       timestamp: Date.now(),
     }
-    root.session.append(SWARM_EVENT_POST, { post })
+    this.updateState(root, current => withPost(current, post))
     return post
   }
 
@@ -1478,7 +1508,6 @@ export class SwarmService {
           mentions: fallbackMention,
           kind: 'message',
         })
-        await this.ctx.sessions.flush(agent.session)
         didRespond = true
 
         // Wake any members currently blocked in `swarm_wait`.
@@ -1525,7 +1554,6 @@ export class SwarmService {
         directDelivered.clear()
         if (maxDelivered > 0) {
           this.recordMemberRead(agent, member.name, maxDelivered)
-          await this.ctx.sessions.flush(agent.session)
         }
       }
 
@@ -1550,7 +1578,6 @@ export class SwarmService {
       if (unreadMentions.length > 0) {
         const newestUnread = unreadMentions[unreadMentions.length - 1]!
         this.recordMemberNudged(agent, member.name, newestUnread.seq)
-        await this.ctx.sessions.flush(agent.session)
 
         const seqList = unreadMentions.map(p => `#${p.seq} (@${p.author})`).join(', ')
         const preview = unreadMentions

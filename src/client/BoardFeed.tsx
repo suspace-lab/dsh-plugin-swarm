@@ -149,6 +149,8 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
       el.scrollTop = el.scrollHeight
       atBottomRef.current = true
       setUnseen(0)
+      // Re-pin after sibling layout (e.g. a restored multi-line draft) settles.
+      requestAnimationFrame(() => { if (atBottomRef.current) el.scrollTop = el.scrollHeight })
     } else if (first !== undefined && prev.first !== undefined && first < prev.first && last === prev.last) {
       // Older history prepended → keep the viewport anchored.
       el.scrollTop += el.scrollHeight - prev.height
@@ -162,6 +164,18 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
     }
     prevRef.current = { first, last, len: posts.length, height: el.scrollHeight, key: filterKey }
   }, [posts, filterKey])
+
+  // Stay pinned to the latest message when the feed's viewport shrinks or grows
+  // (e.g. the composer auto-grows while typing a multi-line message).
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      if (atBottomRef.current) el.scrollTop = el.scrollHeight
+    })
+    ro.observe(el)
+    return () => { ro.disconnect() }
+  }, [])
 
   return (
     <div className="sw-feed-wrap">

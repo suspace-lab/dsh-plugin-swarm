@@ -2,15 +2,14 @@
  * Client (Browser / Electron Desktop) entry point for `dsh-plugin-swarm`.
  *
  * Registers:
- *  1. Right Sidebar Tab (`kind: 'swarm'`) — works on both DSH 0.2.2-rc.x and 0.2.3-alpha.x.
- *  2. Compact Session Panel section (`conversation.session.panel.section`) — activates on DSH >= 0.2.3.
+ *  1. Conversation View tab (`conversation.view`, the Swarm Board next to Chat/Trajectory).
+ *  2. Right Sidebar Tab (`kind: 'swarm'`).
  *  3. Optional keyboard shortcut (`Cmd+Shift+M` on macOS) to open the Swarm Board directly.
  */
 
 import React from 'react'
 import { installSwarmStyles } from './styles.ts'
 import { SwarmBoardTab } from './SwarmBoardTab.tsx'
-import { SwarmPanelSection } from './SwarmPanel.tsx'
 
 export const SWARM_TAB_ID = 'dsh-plugin-swarm'
 export const SWARM_TAB_KIND = 'swarm'
@@ -42,7 +41,12 @@ function SwarmTabTitle(): React.ReactElement {
 }
 
 function SwarmTabBody(props: { readonly sessionId: string }): React.ReactElement {
-  return <SwarmBoardTab sessionId={props.sessionId} />
+  return <SwarmBoardTab sessionId={props.sessionId} variant="pane" />
+}
+
+/** `conversation.view` body: opts into the host composer overlay so the board owns its scroller. */
+function SwarmViewBody(props: { readonly sessionId: string }): React.ReactElement {
+  return <SwarmBoardTab sessionId={props.sessionId} variant="view" />
 }
 
 export const inject = ['slots']
@@ -58,20 +62,11 @@ export function apply(ctx: DshClientContext): void {
       order: 20,
       label: () => 'Swarm',
     },
-    SwarmTabBody,
+    SwarmViewBody,
   ))
-
-  let openSwarmBoardForSession: ((sessionId: string) => void) | undefined
 
   // 2. Right Sidebar Tab (compatible with DSH 0.2.2-rc.x and 0.2.3-alpha.x)
   ctx.inject(['sidebarRightTabs', 'sidebarRight', 'slots'], (scope) => {
-    openSwarmBoardForSession = (sessionId: string) => {
-      if (scope.sidebarRight?.isExpanded && !scope.sidebarRight.isExpanded()) {
-        scope.sidebarRight.toggleExpanded?.()
-      }
-      scope.sidebarRight?.openTab?.(SWARM_TAB_KIND, sessionId)
-    }
-
     scope.effect(() => scope.sidebarRightTabs!.register({
       id: SWARM_TAB_ID,
       kind: SWARM_TAB_KIND,
@@ -130,21 +125,4 @@ export function apply(ctx: DshClientContext): void {
       }), 'dsh-plugin-swarm: shortcut')
     })
   })
-
-  // 2. Compact Session Panel Section (auto-activates on DSH >= 0.2.3-alpha)
-  ctx.slots?.inject('conversation.session.panel.section', () => ctx.slots!.register(
-    {
-      name: 'conversation.session.panel.section',
-      id: 'dsh-plugin-swarm',
-      order: 240,
-      label: () => 'Swarm',
-    },
-    (props: { readonly sessionId: string; readonly useProjection?: (key: string) => any }) => (
-      <SwarmPanelSection
-        sessionId={props.sessionId}
-        useProjection={props.useProjection}
-        onOpenBoard={openSwarmBoardForSession}
-      />
-    ),
-  ))
 }

@@ -10,6 +10,12 @@ import { useNow, useSwarmState } from './useSwarmState.ts'
 
 export interface SwarmBoardTabProps {
   readonly sessionId: string
+  /**
+   * Where the board is mounted. `view` = the `conversation.view` tab next to Chat/Trajectory:
+   * the board opts into the host composer overlay so the shell stops scrolling and hands the
+   * board a bounded height (the same contract the built-in Trajectory view uses).
+   */
+  readonly variant?: 'view' | 'pane'
 }
 
 const UI_PREFS_KEY = 'dsh-swarm-ui-prefs'
@@ -102,7 +108,7 @@ function EditableTitle({ title, onRename }: { readonly title: string; readonly o
   )
 }
 
-export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactElement {
+export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProps): React.ReactElement {
   const { view, error, refreshing, loadingEarlier, refresh, applyView, loadEarlier, setError } = useSwarmState(sessionId)
   const now = useNow()
 
@@ -159,6 +165,15 @@ export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactEle
 
   // Global shortcuts inside the board: "/" focuses search, Esc clears filters.
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const rootProps = {
+    className: 'sw-root',
+    ref: rootRef,
+    'data-sw-variant': variant,
+    // Host contract (ui-conversation ConversationRoot.module.css): a View carrying this marker owns
+    // its scrollers. The shell's scroll body stops scrolling, the view area gets a bounded height,
+    // width-resize strips are removed and the host composer floats over the view's bottom band.
+    ...(variant === 'view' ? { 'data-conversation-composer-overlay': '' } : {}),
+  }
   useEffect(() => {
     const el = rootRef.current
     if (!el) return
@@ -214,7 +229,7 @@ export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactEle
 
   if (!view) {
     return (
-      <div className="sw-root" ref={rootRef}>
+      <div {...rootProps}>
         <div className="sw-skeleton">
           <div className="sw-skel sw-skel-title" />
           <div className="sw-skel sw-skel-row" />
@@ -228,7 +243,7 @@ export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactEle
 
   if (!view.active) {
     return (
-      <div className="sw-root" ref={rootRef}>
+      <div {...rootProps}>
         <div className="sw-hero">
           <span className="sw-hero-icon"><Icon.Swarm size={26} /></span>
           <h3 className="sw-hero-title">Swarm Board</h3>
@@ -256,7 +271,7 @@ export function SwarmBoardTab({ sessionId }: SwarmBoardTabProps): React.ReactEle
   const filtering = !!filterMember || !!deferredSearch
 
   return (
-    <div className="sw-root" ref={rootRef}>
+    <div {...rootProps}>
       {/* Header */}
       <header className="sw-header">
         <span className="sw-header-icon"><Icon.Swarm size={16} /></span>

@@ -41,7 +41,7 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
     const lifetime = new AbortController()
     connCtx.effect(() => () => { lifetime.abort() }, 'dsh-plugin-swarm: routes lifetime')
 
-    connection.fetch.register({
+    connCtx.effect(() => connection.fetch.register({
       path: SWARM_STATE_PATH,
       methods: ['GET'],
       requestBody: 'buffered',
@@ -74,9 +74,9 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
           return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500)
         }
       },
-    })
+    }), 'dsh-plugin-swarm: state route')
 
-    connection.fetch.register({
+    connCtx.effect(() => connection.fetch.register({
       path: SWARM_MESSAGES_PATH,
       methods: ['GET'],
       requestBody: 'buffered',
@@ -105,9 +105,9 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
           return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500)
         }
       },
-    })
+    }), 'dsh-plugin-swarm: messages route')
 
-    connection.fetch.register({
+    connCtx.effect(() => connection.fetch.register({
       path: SWARM_ACTION_PATH,
       methods: ['POST'],
       requestBody: 'buffered',
@@ -191,6 +191,6 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
           return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 400)
         }
       },
-    })
+    }), 'dsh-plugin-swarm: action route')
   })
 }

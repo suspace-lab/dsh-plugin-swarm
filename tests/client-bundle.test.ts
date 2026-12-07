@@ -71,7 +71,6 @@ describe('built DSH artifacts verification', () => {
     expect(registeredSlots).toContain('conversation.view')
     expect(registeredSlots).toContain('sidebar.right.pane.tab')
     expect(registeredSlots).toContain('sidebar.right.pane.tab.title')
-    expect(registeredSlots).toContain('conversation.session.panel.section')
     expect(registeredShortcuts).toHaveLength(1)
   })
 

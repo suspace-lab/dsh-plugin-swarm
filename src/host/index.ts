@@ -2,7 +2,7 @@
  * Host entry point for `dsh-plugin-swarm`.
  *
  * Composes:
- *  - Durable Session projection (`swarm`) persisted in the root session log
+ *  - Durable board/roster state in a plugin-owned `ctx.storageDomain` (never in the Session log)
  *  - `SwarmService` orchestrator over `ctx.subagents` + Git worktree/clone isolation
  *  - `swarm` and `swarm_post` tools + dynamic system prompt section
  *  - `/swarm` slash command (optional, activates when `commands` is present)
@@ -19,7 +19,6 @@ export const name = 'dsh-plugin-swarm'
 export const inject = [
   'agents',
   'sessions',
-  'sessionProjections',
   'subagents',
   'tools',
   'systemPrompt',
@@ -28,7 +27,8 @@ export const inject = [
 export { SwarmService } from './service.ts'
 export * from '../shared/types.ts'
 export * from '../shared/names.ts'
-export * from './projection.ts'
+export * from './store.ts'
+export * from './state.ts'
 export * from './workspace.ts'
 
 export async function apply(ctx: DshHostContext, config: SwarmPluginConfig = {}): Promise<void> {

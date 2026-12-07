@@ -6,7 +6,6 @@ import type {
   DshContentBlock,
   DshHostContext,
   DshSession,
-  DshSessionEvent,
   DshSubagentActivation,
   DshToolDefinition,
 } from '../src/shared/types.ts'
@@ -23,31 +22,31 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
   const steered: Array<{ id: string; message: unknown }> = []
   let promptSectionFn: ((ctx: { agent?: DshAgent }) => string) | undefined
 
-  const projections = new Map<string, {
-    init: (header: { id: string }, inherited: number) => any
-    apply: (state: any, event: DshSessionEvent) => any
-  }>()
-  const sessionStates = new WeakMap<DshSession, Map<string, any>>()
+  // In-memory stand-in for `ctx.storageDomain` (records survive across `apply` calls).
+  const domainRecords = new Map<string, unknown>()
+  const domainTable = {
+    get: (key: string) => domainRecords.get(key) as any,
+    entries: () => domainRecords.entries() as any,
+    put: async (key: string, value: unknown) => { domainRecords.set(key, value) },
+  }
+  const storageDomain = {
+    async open() {
+      return { table: () => domainTable, close: async () => undefined }
+    },
+  }
+
+  // The plugin must never write session events: unknown types without the
+  // `ignorable` envelope marker make the stored session unreadable on restart.
+  const sessionAppends: Array<{ sessionId: string; type: string; data: unknown }> = []
 
   function makeSession(id: string, cwd = '/workspace'): DshSession {
-    let seq = 0
-    const session: DshSession = {
+    return {
       id,
       header: { id, cwd },
       append(type: string, data: unknown) {
-        const event: DshSessionEvent = { seq: seq++, type, data, time: Date.now() }
-        let stateMap = sessionStates.get(session)
-        if (!stateMap) {
-          stateMap = new Map()
-          sessionStates.set(session, stateMap)
-        }
-        for (const [key, def] of projections) {
-          const cur = stateMap.has(key) ? stateMap.get(key) : def.init(session.header, 0)
-          stateMap.set(key, def.apply(cur, event))
-        }
+        sessionAppends.push({ sessionId: id, type, data })
       },
-    }
-    return session
+    } as DshSession & { append(type: string, data: unknown): void }
   }
 
   function makeAgent(id: string, status: 'idle' | 'running' = 'idle', model = { provider: 'deepseek', model: 'deepseek-chat' }): DshAgent {
@@ -78,24 +77,6 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
     },
     sessions: {
       flush: async () => undefined,
-    },
-    sessionProjections: {
-      async register(def) {
-        projections.set(def.key, def)
-        return {
-          stateOf(session: DshSession) {
-            let stateMap = sessionStates.get(session)
-            if (!stateMap) {
-              stateMap = new Map()
-              sessionStates.set(session, stateMap)
-            }
-            if (!stateMap.has(def.key)) {
-              stateMap.set(def.key, def.init(session.header, 0))
-            }
-            return stateMap.get(def.key)
-          },
-        }
-      },
     },
     subagents: {
       rootOf: () => root,
@@ -178,6 +159,7 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
       },
     },
     get<T = unknown>(name: string): T | undefined {
+      if (name === 'storageDomain') return storageDomain as T
       return (ctx as unknown as Record<string, unknown>)[name] as T | undefined
     },
     on(event, listener) {
@@ -205,7 +187,7 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
 
   // Enforce Cordis 4 strict inject rules: direct property access on un-injected services throws.
   const injectedSet = new Set([
-    'agents', 'sessions', 'sessionProjections', 'subagents', 'tools', 'systemPrompt',
+    'agents', 'sessions', 'subagents', 'tools', 'systemPrompt',
     'get', 'on', 'effect', 'inject', 'provide',
   ])
   const strictCtx = new Proxy(ctx, {
@@ -220,6 +202,7 @@ function createMockHost(options: { supportSubagentSelectModel?: boolean } = {}) 
   return {
     ctx: strictCtx,
     root,
+    sessionAppends,
     agents,
     tools,
     commands,
@@ -363,6 +346,24 @@ describe('SwarmService end-to-end integration', () => {
     const userPostBody = await userPostResp.json() as any
     expect(userPostBody.ok).toBe(true)
     expect(userPostBody.data.posts.at(-1).author).toBe('user')
+
+    // Regression: durable state lives in the storage domain; the plugin must never
+    // append to the Session log (unknown non-ignorable events brick the session).
+    expect(host.sessionAppends).toEqual([])
+  })
+
+  it('never appends Swarm events to the Session log', async () => {
+    const host = createMockHost()
+    await apply(host.ctx)
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const signal = new AbortController().signal
+
+    await swarmTool.execute({ action: 'title', title: 'No session writes' }, { agent: host.root, signal })
+    await swarmTool.execute({ action: 'add', name: 'scribe', brief: 'Write things.' }, { agent: host.root, signal })
+    await postTool.execute({ message: '@coordinator started' }, { agent: host.root, signal })
+
+    expect(host.sessionAppends).toEqual([])
   })
 
   it('supports DSH 0.2.2-rc.x fallback model switching without subagents.selectModel', async () => {

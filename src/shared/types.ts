@@ -194,13 +194,6 @@ export interface DshContentBlock {
   readonly text: string
 }
 
-export interface DshSessionEvent {
-  readonly seq: number
-  readonly time?: number
-  readonly type: string
-  readonly data: unknown
-}
-
 export interface DshSession {
   readonly id: string
   readonly header: {
@@ -208,8 +201,7 @@ export interface DshSession {
     readonly cwd?: string
     readonly origin?: string
   }
-  append(type: string, data: unknown): void
-  readEvents?(): Promise<readonly DshSessionEvent[]>
+  readEvents?(): Promise<readonly unknown[]>
 }
 
 export interface DshAgentModel {
@@ -291,24 +283,6 @@ export interface DshSubagentRuntime {
   getProvider?(name: string): { readonly name: string; readonly capabilities?: Record<string, boolean> } | undefined
 }
 
-export interface DshProjectionHandle<S> {
-  stateOf(session: DshSession): S
-}
-
-export interface DshSessionProjections {
-  register<S, V = S>(definition: {
-    readonly key: string
-    readonly stateVersion: number
-    readonly stateSchema: unknown
-    readonly init: (header: { readonly id: string }, inheritedEventCount: number) => S
-    readonly apply: (state: S, event: DshSessionEvent) => S
-    readonly wire?: {
-      readonly viewSchema: unknown
-      readonly view: (state: S) => V
-    }
-  }): Promise<DshProjectionHandle<S>>
-}
-
 export interface DshToolRunContext {
   readonly agent?: DshAgent
   readonly signal: AbortSignal
@@ -318,7 +292,6 @@ export interface DshToolDefinition {
   readonly name: string
   readonly description: string
   readonly parameters: Record<string, unknown>
-  readonly environment?: 'independent' | 'workspace'
   readonly output: {
     readonly schema: Record<string, unknown>
     render(args: unknown, value: unknown): DshContentBlock[]
@@ -363,7 +336,6 @@ export interface DshHostContext {
   readonly sessions: {
     flush(session: DshSession): Promise<void>
   }
-  readonly sessionProjections: DshSessionProjections
   readonly subagents: DshSubagentRuntime
   readonly tools: {
     register(tool: DshToolDefinition): () => void
