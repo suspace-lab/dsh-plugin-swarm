@@ -36,15 +36,14 @@ Swarm 的看板与名册状态保存在 Host 的 **`ctx.storageDomain`**（域 `
 
 1. 打开 `/Applications/DeepSeek Harness.app`。
 2. 进入 **插件（Plugins）→ 添加插件（Add plugin）→ 安装第三方插件（Install a third-party plugin）**。
-3. 粘贴以下任一地址并点击安装（推荐第一个，直接拉取预构建 `.tgz`，无需克隆仓库或审批 build 脚本）：
-   - **GitHub Release 预构建包（推荐）**：
+3. 粘贴以下任一地址并点击安装：
+   - **GitHub 仓库（直接跟踪最新主分支，仓库已含预构建产物）**：
      ```text
-     https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.2.1/dsh-plugin-swarm-0.2.1.tgz
+     github:suspace-lab/dsh-plugin-swarm
      ```
-   - **GitHub 仓库标签**：
-     ```text
-     github:suspace-lab/dsh-plugin-swarm#v0.2.1
-     ```
+     （如需锁定特定版本，可在末尾附加 `#<tag>`）
+   - **GitHub Release 预构建 `.tgz`（无需克隆仓库）**：
+     打开 [GitHub Latest Release](https://github.com/suspace-lab/dsh-plugin-swarm/releases/latest)，复制附件中 `.tgz` 文件的下载链接粘贴到输入框即可。
    - **本机绝对路径**（克隆仓库到本地后）：
      ```text
      /绝对路径/to/dsh-plugin-swarm
@@ -54,9 +53,11 @@ Swarm 的看板与名册状态保存在 Host 的 **`ctx.storageDomain`**（域 `
 ### 方式 B：命令行安装（仅限 `web` 或自定义 profile）
 
 ```bash
-dsh plugin --profile web add https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.2.1/dsh-plugin-swarm-0.2.1.tgz
+dsh plugin --profile web add github:suspace-lab/dsh-plugin-swarm
 ```
 
+> 也可以将上述地址替换为 [GitHub Latest Release](https://github.com/suspace-lab/dsh-plugin-swarm/releases/latest) 中的 `.tgz` 下载链接。
+>
 > 卸载：桌面端在 **Plugins** 页面直接卸载；CLI profile 使用 `dsh plugin --profile web remove dsh-plugin-swarm`。
 
 ## 使用方式

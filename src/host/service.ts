@@ -739,7 +739,6 @@ export class SwarmService {
         gitBranch: provisioned.gitBranch,
         assignment: assignmentText,
         boardSeq: post.seq,
-        recentPosts: this.stateOf(root.session).posts.slice(-12),
         ...(coldForkContext ? { coldForkContext } : {}),
       })
 
@@ -873,10 +872,14 @@ export class SwarmService {
       if (!target) continue
 
       const targetState = this.computeMemberState(target)
+      const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
+      const recipientHint = target.role === 'coordinator'
+        ? `(Board head is now #${post.seq}. Judge this update: assign follow-up work via \`swarm_post\`, land/merge and \`kill\` finished workers, or post \`[done] <summary>\` (no \`@\`) and report to the user if all work is complete.)`
+        : `(You were @mentioned as @${targetName} at #${post.seq}. Act on this, post your update or handoff via \`swarm_post\` — start completion posts with \`@${targetOwner} [done] <summary>\` — then end your turn; do NOT call \`swarm_wait\` after finishing.)`
       const notificationText =
         `[Swarm Board #${post.seq}] @${authorName} posted:\n\n`
         + `${trimmed}\n\n`
-        + `(You were @mentioned as @${targetName}. Respond on the shared board using \`swarm_post\` and @mention whoever should act next.)`
+        + recipientHint
 
       try {
         if (target.role === 'coordinator' && isUser) {
@@ -1008,6 +1011,7 @@ export class SwarmService {
 
     // Notify the worker about the model switch so it can resume any unfinished work.
     if (target.role === 'worker' && targetName !== callerName) {
+      const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
       try {
         await this.ctx.subagents.sendMessage(
           isUser ? root : caller,
@@ -1015,7 +1019,8 @@ export class SwarmService {
           [{
             type: 'text',
             text: `[Swarm System] Your model has been switched to ${modelLabel}${reasonSuffix}. `
-              + 'Your conversation history is intact; resume any unfinished work and report on the board via `swarm_post`.',
+              + `Your conversation history is intact; read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\`, `
+              + `resume unfinished work, report via \`swarm_post\` (use \`@${targetOwner} [done] <summary>\` when finished), and end your turn.`,
           }],
           { signal },
         )
@@ -1109,13 +1114,14 @@ export class SwarmService {
     const wsHint = target.workspaceMode !== 'inherit'
       ? `Check your workspace at \`${target.workspacePath}\` (\`git status\`) before continuing. `
       : ''
+    const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
     const resumeText = customMsg
       ? `[Swarm Resume by @${isUser ? 'user' : callerName}${nextModelLabel ? `, model=${nextModelLabel}` : ''}]\n\n${customMsg}\n\n`
-        + `(Read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\` and report progress or \`[done]\` via \`swarm_post\`.)`
+        + `(Read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\`, report progress or \`@${targetOwner} [done] <summary>\` via \`swarm_post\`, then end your turn.)`
       : `[Swarm Resume by @${isUser ? 'user' : callerName}${nextModelLabel ? `, model=${nextModelLabel}` : ''}] `
         + `${errorContext}${wsHint}`
         + `Read any missed board posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\` and continue your assignment. `
-        + `Post progress or \`[done]\` via \`swarm_post\`.`
+        + `Report progress or \`@${targetOwner} [done] <summary>\` via \`swarm_post\`, then end your turn.`
 
     try {
       await this.ctx.subagents.sendMessage(
@@ -1290,7 +1296,6 @@ export class SwarmService {
       gitBranch,
       assignment: assignmentText,
       boardSeq: post.seq,
-      recentPosts: this.stateOf(root.session).posts.slice(-12),
       coldForkContext: {
         sourceName: targetName,
         sourceState: target.phase === 'failed' ? 'failed' : 'stopped',
@@ -1543,14 +1548,20 @@ export class SwarmService {
         })
         if (!safety.safe) {
           const reason = `Isolated workspace "${target.workspacePath}" has unlanded work (${safety.reason}).`
+          const landHint = target.gitBranch
+            ? `commit/merge branch \`${target.gitBranch}\` first`
+            : `commit/land changes in \`${target.workspacePath}\` first`
           if (singleExplicitTarget) {
             throw new Error(
               `Refusing to kill @${target.name}: ${reason} `
-              + `Land/merge first, use \`swarm({ action: "replace", name: "${target.name}" })\` to hand off the workspace, `
-              + `or re-run \`kill\` with \`force: true\` to discard it.`,
+              + `To keep this work, ${landHint} or use \`swarm({ action: "replace", name: "${target.name}" })\` to hand off the workspace. `
+              + `Only pass \`force: true\` if you intentionally want to permanently discard these changes.`,
             )
           }
-          skipped.push({ name: target.name, reason: `${reason} Land/merge first, use \`replace\`, or pass \`force: true\`.` })
+          skipped.push({
+            name: target.name,
+            reason: `${reason} To keep work, ${landHint} or use \`replace\`; only pass \`force: true\` to discard.`,
+          })
           continue
         }
       }
@@ -1657,10 +1668,7 @@ export class SwarmService {
     if (!state.active) {
       // Only advertise the swarm tool lightly to the root agent when inactive.
       if (agent.id !== root.id) return ''
-      return [
-        'Swarm orchestration (`swarm`, `swarm_post`, `swarm_read`, `swarm_wait`) is installed.',
-        'ONLY call `swarm` when the user explicitly invokes `/swarm` or asks you to spin up a multi-agent swarm. Never start or inspect a swarm on your own.',
-      ].join('\n')
+      return 'Swarm mode is available via `swarm`, but ONLY when the user explicitly invokes `/swarm` or asks for a multi-agent swarm (use the regular `subagent` tool for ordinary delegation). Never start or inspect a swarm on your own.'
     }
 
     const selfName = this.rosterNameOf(agent)
@@ -1675,6 +1683,15 @@ export class SwarmService {
     const failedWorkers = liveWorkers.filter(m => m.phase === 'failed')
     const stoppedWorkers = liveWorkers.filter(m => this.computeMemberState(m) === 'stopped' && m.phase !== 'failed')
 
+    const liveMemberSummaries = state.members.map(m => ({
+      name: m.name,
+      role: m.role,
+      state: this.computeMemberState(m),
+      ...(m.phase ? { phase: m.phase } : {}),
+      ...(m.lastReadSeq !== undefined ? { lastReadSeq: m.lastReadSeq } : {}),
+    }))
+    const stallWarning = this.computeStallWarning(state, liveMemberSummaries)
+
     const rosterLines = activeMembers.map(m => {
       const liveState = this.computeMemberState(m)
       const modelStr = m.model ? `${m.model.provider}/${m.model.model}` : 'default'
@@ -1685,7 +1702,8 @@ export class SwarmService {
         : ''
       const healthParts: string[] = []
       if (m.phase === 'failed') {
-        healthParts.push(`FAILED${m.lastStopReason ? `:${m.lastStopReason}` : ''}${m.lastError ? ` (${m.lastError.slice(0, 80)})` : ''}`)
+        const failCountStr = m.failureCount && m.failureCount > 1 ? ` x${m.failureCount}` : ''
+        healthParts.push(`FAILED${failCountStr}${m.lastStopReason ? `:${m.lastStopReason}` : ''}${m.lastError ? ` (${m.lastError.slice(0, 80)})` : ''}`)
       }
       if (m.doneSeq !== undefined && liveState !== 'working') {
         healthParts.push(`done@#${m.doneSeq}`)
@@ -1694,7 +1712,12 @@ export class SwarmService {
       return `- @${m.name} (${m.role}, ${liveState}, model=${modelStr}, workspace=${wsInfo}, unread=${unreadCount}${parkHint}${healthHint})`
     })
 
-    const recentBoard = state.posts.slice(-8).map(p => `[#${p.seq}] @${p.author}: ${p.content.slice(0, 280)}`)
+    const recentBoard = state.posts.slice(-8).map(p => {
+      const snippet = p.content.length > 280
+        ? `${p.content.slice(0, 280)}... [truncated; call swarm_read({ seqs: [${p.seq}] })]`
+        : p.content
+      return `[#${p.seq}] @${p.author}: ${snippet}`
+    })
 
     const capacityParts: string[] = [`${liveWorkers.length}/${state.maxLiveWorkers} live workers`]
     if (doneWorkers.length > 0) capacityParts.push(`${doneWorkers.length} done`)
@@ -1706,48 +1729,59 @@ export class SwarmService {
         : '')
 
     const isCoordinator = selfName === COORDINATOR_NAME
+    const workerOwner = selfRecord?.spawnedBy ?? COORDINATOR_NAME
     const rolePlaybook = isCoordinator
       ? [
           '### Coordinator Playbook',
-          '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Keep your own turns short so you stay free to respond to the user (quick read-only lookups to answer the user are fine).',
-          '- **Shape the swarm**: split into non-colliding pieces (never two authors in the same file), stay lean, name workers for their job (`parser`, `verifier`, `docs` — never `agent-1`), and aim for ~1 verifier (`workspace: "inherit"`, reports bugs to the author without editing) per 2–4 authors (`workspace: "share"`).',
-          '- **Briefs are public and complete**: a fresh worker has not seen this conversation unless `fork` is used. State what it owns, what it must not touch, and what done looks like; instruct workers to begin their final completion post with `[done]` after the `@mention` (e.g. `@coordinator [done] <summary>`).',
-          '- **Workspaces & landing**: `workspace: "share"` creates a git worktree starting from `HEAD` (uncommitted changes in the parent working tree are not copied); `"branch"` creates an isolated clone. Have authors commit their changes and always land/merge before `kill` (push to a remote only if the user asks).',
-          '- **Recovery & slot management (cap ' + state.maxLiveWorkers + ')**:',
-          '  - Keep `waiting` workers alive if you will hand them follow-up work (`waiting` costs nothing; use `swarm({ action: "model", name, model, reason })` to switch models while keeping history).',
-          '  - When a worker is `stopped` or `FAILED`, try `swarm({ action: "resume", name })` first (0 extra slots). If in-place resume fails or the model/session is broken, use `swarm({ action: "replace", name, model? })` to hand off its task and isolated workspace to a fresh worker at **0 net slots** (works even at full capacity).',
-          '  - Once a worker has reported `[done]` and its work is landed/merged (or a failed worker is no longer needed), proactively free its slot with `swarm({ action: "kill", name })`, batch `names: [...]`, or `filter: "done" | "failed"`. `kill` protects dirty/unmerged worktrees unless `force: true`; killing a worker does NOT kill helpers it added, and killed names cannot be reused.',
-          '- **Loop & wrap-up**: check `swarm({ action: "status" })`, hand work to `waiting` workers by `@name`, block with `swarm_wait({ since })`, then `swarm_read({ since })` and judge. If every worker is `waiting` and the goal is not done, the swarm is waiting on you. Before reporting the finished job to the user, post one line `[done] <summary>` (with no `@`) on the board.',
+          '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Keep your turns short so you stay responsive to the user (quick read-only lookups to plan or answer the user are fine). If the user asks for something new mid-swarm, brief a worker for it instead of doing it inline.',
+          '- **Size & split cleanly**: keep the swarm lean (usually 2–4 workers; split only along truly independent files/targets — never let two authors edit the same file). Name workers for their job using lowercase letters, digits, and hyphens starting with a letter (`parser`, `auth-fix`, `verifier` — never `agent-1`). Pair every 2–4 authors (`workspace: "share"`) with 1 read-only verifier (`workspace: "inherit"`).',
+          '- **Write complete, self-contained briefs**: a fresh worker has not seen this conversation unless `fork` is set. Every `brief` is public and must state: (1) owned files/scope, (2) what NOT to touch, (3) key context/constraints it cannot easily infer, and (4) exact done criteria — require workers to start completion posts with `@coordinator [done] <summary>` (e.g. `@coordinator [done] Updated src/parser.ts (branch ..., commit ...); tests pass.`).',
+          '- **Model & backend discipline**: leave `model` and `provider` unset on `add` unless the user explicitly asked. Only call `models` or `model` when the user asks or a member hits model/rate-limit errors (state `reason`; never `kill` and `add` just to switch models).',
+          '- **Member states**: `working` = mid-turn (messages queue for when it finishes; do not expect an immediate reply or kill it prematurely); `waiting` = idle at zero cost (hand it follow-up work via `@name`); `stopped` = unloaded (`@name` or `resume` revives it); `killed` = permanent tombstone (name cannot be reused).',
+          '- **Land isolated work BEFORE `kill`**: `workspace: "share"` creates a git worktree from `HEAD` (uncommitted edits in the parent repo are NOT copied). Require authors to `git add && git commit` inside their workspace and include their branch + commit hash in `[done]`. Before `kill`, merge each branch into the main workspace (e.g. `git merge <branch>`, or delegate multi-branch integration to an `integrator` worker on `workspace: "inherit"`) and verify tests pass. Push to a remote only if the user asks. NEVER pass `force: true` to `kill` just to bypass an unlanded-work error unless you intentionally want to discard those changes.',
+          `- **Recover failures & manage slots (cap ${state.maxLiveWorkers})**:`,
+          '  - When a worker is `stopped` or `FAILED` once, try `swarm({ action: "resume", name })` first (0 extra slots). If it fails repeatedly (`x2+`) or `resume` fails, use `swarm({ action: "replace", name, model? })` to hand off its task and isolated workspace at **0 net slots** (works even at full capacity).',
+          '  - Keep `waiting` workers if follow-up work is coming; once a `[done]` worker\'s changes are landed (or a failed worker is unneeded), free its slot with `swarm({ action: "kill", name })`, `names: [...]`, or `filter: "done" | "failed"`. Killing a worker does NOT kill helpers it added.',
+          '- **Waiting, stalls & wrap-up**:',
+          '  - To block synchronously inside your current turn for the next worker update, call `swarm_wait({ since })` (pass the highest `#seq` you have seen); it returns the new `messages` directly, so do NOT immediately call `swarm_read({ since })` again for the same range. If you are replying to the user or want to leave the chat idle, just end your turn (worker `@coordinator` posts will wake you).',
+          '  - If a `Stall Warning` appears or every worker is `waiting` while the goal is unfinished, unblock it immediately: route unaddressed results, re-ping unanswered mentions, `resume`/`replace` failed workers, or assign the next step.',
+          '  - Before giving the final answer to the user, post one line `[done] <summary>` (with NO `@`) on the board.',
         ]
       : [
           '### Worker Playbook',
-          '- **Stay in your lane**: own only what your brief assigned and do not touch files owned by other workers. If you are a verifier, report findings directly to the author by `@name` instead of editing their files.',
-          '- **Peer-to-peer handoffs & `[done]`**: `@<name>` is a wakeup doorbell, never a CC. On peer handoffs (`author <-> verifier`), `@mention` only the peer(s) who act next; tag `@' + (selfRecord?.spawnedBy ?? COORDINATOR_NAME) + '` when your final deliverable is ready, on a blocker/decision, or when no next peer exists. Begin your final completion post with `[done]` after the `@mention` (e.g. `@' + (selfRecord?.spawnedBy ?? COORDINATOR_NAME) + ' [done] <summary>`).',
-          '- **Workspace & helpers**: if you are in a `share`/`branch` workspace, commit your changes there before reporting done (push to a remote only if asked). You may spawn helpers with `swarm({ action: "add", ... })` and manage (`model`/`resume`/`replace`/`kill`) only helpers you added; leave other members to `@coordinator`.',
+          '- **Stay in your lane**: own only what your brief assigns and never touch files owned by other workers.',
+          '- **Verify with evidence**: if you are a verifier, read the actual diffs/files and run tests/commands — never approve from another worker\'s summary alone. Report issues directly to the author by `@name` with exact `file:line` and repro steps (do NOT edit their files and do NOT CC `@coordinator` unless blocked); post `@coordinator [done] ...` once verified.',
+          `- **Doorbell addressing & \`[done]\` format**: \`@<name>\` is a wakeup doorbell, never a CC (every \`@mention\` wakes that agent and costs a turn). On peer handoffs (\`author <-> verifier\`), \`@mention\` only the next peer; tag \`@${workerOwner}\` when your final deliverable is ready, on a blocker/decision, or when no next peer exists. Start completion posts with \`[done]\` immediately after \`@mention\` (exact format: \`@${workerOwner} [done] <summary>\` — NEVER put \`[done]\` at the end).`,
+          '- **Commit & end your turn cleanly**: if you are in a `share`/`branch` workspace, `git add && git commit` your changes and include the branch name + commit hash in your `[done]` post (push to a remote only if asked). After posting your handoff or `[done]` via `swarm_post`, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait` (calling `swarm_wait` keeps you marked `working` in DSH; ending your turn puts you in `waiting` cleanly so future `@mentions` wake you).',
+          '- **Helpers**: do NOT spawn sub-helpers unless your brief explicitly requests it or your slice genuinely requires parallel sub-tasks. If you do spawn helpers, you may manage (`model`/`resume`/`replace`/`kill`) only helpers you added.',
         ]
 
+    // Place static identity + playbook + board rules BEFORE dynamic state/roster/posts
+    // so prefix KV-caching hits across turns (especially important for DeepSeek models).
     const lines = [
       `## Active Swarm: "${state.title}"`,
       `Your roster name is \`@${selfName}\` (role: ${isCoordinator ? 'coordinator' : 'worker'}).`,
-      `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
-      capacityLine,
-      ...(selfRecord?.spawnedBy ? [`You were spawned by \`@${selfRecord.spawnedBy}\`. Report back to \`@${selfRecord.spawnedBy}\` on the board when done.`] : []),
+      ...(selfRecord?.spawnedBy ? [`You were spawned by \`@${selfRecord.spawnedBy}\`. Report final deliverables and blockers to \`@${selfRecord.spawnedBy}\` on the board.`] : []),
       ...(selfRecord?.workspaceMode && selfRecord.workspaceMode !== 'inherit'
         ? [`Your isolated workspace (${selfRecord.workspaceMode}) is at \`${selfRecord.workspacePath}\` on branch \`${selfRecord.gitBranch ?? 'HEAD'}\`.`]
         : []),
       '',
-      '### Swarm Roster',
-      ...rosterLines,
-      '',
       ...rolePlaybook,
       '',
       '### Shared Message Board Rules',
-      '- Use `swarm_post` to post progress, questions, or results to the public shared board.',
-      '- `@<name>` is a wakeup doorbell (never a CC). Supports exact names, shard group prefixes (`@coder` wakes `coder-1..k`), and `@all` (only for genuine swarm-wide rules/decisions, not routine status).',
-      '- Refer to earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or summarize another member\'s report into a new post.',
-      '- Use `swarm_read({ since, limit, seqs })` to read full append-only board history from any `#seq` (`since: 0` reads from the beginning).',
-      '- Use `swarm_wait({ since, mentions_only })` to block for the next relevant post instead of polling `swarm({ action: "status" })` in a loop (pass the highest `#seq` you have actually seen, not the board head).',
-      '- Use `swarm` with `action: "status" | "models" | "add" | "model" | "resume" | "replace" | "kill" | "title"` for lifecycle management (`kill` accepts a name, group prefix, `names[]`, or `filter: "done" | "failed" | "stopped"`).',
+      '- Use `swarm_post` to post updates, questions, handoffs, or `[done]` reports to the public board.',
+      '- `@<name>` is a wakeup doorbell, never a CC (supports exact names, shard prefixes like `@coder` for `coder-1..k`, and `@all` strictly for swarm-wide rules/decisions — never for routine status).',
+      '- Cite earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or paraphrase another member\'s full report into a new post.',
+      '- Use `swarm_read({ since, limit, seqs })` to read full untruncated board history (`since: 0` from the start, or `seqs: [4]` for a specific post).',
+      '- Never poll `swarm({ action: "status" })` in a loop. Coordinator may wait with `swarm_wait({ since })` (returns new posts directly); workers should post via `swarm_post` and end their turn.',
+      '',
+      '### Live Swarm State',
+      `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
+      capacityLine,
+      ...(isCoordinator && stallWarning ? [`**Stall Warning**: ${stallWarning}`] : []),
+      '',
+      '### Swarm Roster',
+      ...rosterLines,
     ]
 
     if (recentBoard.length > 0) {
@@ -1852,7 +1886,7 @@ export class SwarmService {
   /** Lightweight stall detector (cheap monitor equivalent without an extra LLM worker). */
   private computeStallWarning(
     state: SwarmStateSnapshot,
-    members: readonly SwarmMemberView[],
+    members: readonly Pick<SwarmMemberView, 'name' | 'role' | 'state' | 'phase' | 'lastReadSeq'>[],
   ): string | undefined {
     if (!state.active || state.posts.length === 0) return undefined
     const liveMembers = members.filter(m => m.state !== 'killed')
@@ -2113,7 +2147,6 @@ export class SwarmService {
     readonly gitBranch?: string
     readonly assignment: string
     readonly boardSeq: number
-    readonly recentPosts: readonly SwarmBoardPost[]
     readonly coldForkContext?: {
       readonly sourceName: string
       readonly sourceState: 'killed' | 'stopped' | 'failed'
@@ -2122,6 +2155,9 @@ export class SwarmService {
       readonly sourcePosts: readonly SwarmBoardPost[]
     }
   }): string {
+    const doneExample = info.workspaceMode !== 'inherit'
+      ? `\`swarm_post({ message: "@${info.spawnedBy} [done] <summary of changes, branch ${info.gitBranch ?? '<branch>'}, commit <hash>, and test output>" })\``
+      : `\`swarm_post({ message: "@${info.spawnedBy} [done] <concise summary of findings/changes and verification output>" })\``
     const lines = [
       `You are worker \`@${info.workerName}\` in Swarm "${info.title}".`,
       `Spawned by: \`@${info.spawnedBy}\`.`,
@@ -2130,15 +2166,14 @@ export class SwarmService {
       `### Assignment (Board #${info.boardSeq})`,
       info.assignment,
       '',
-      '### Collaboration Protocol',
-      `- Post updates, questions, and final deliverables to the shared board using \`swarm_post\`.`,
-      `- \`@<name>\` is a wakeup doorbell, never a CC: on peer-to-peer handoffs, \`@mention\` only the peer(s) who act next; tag \`@${info.spawnedBy}\` when your final deliverable is ready, on a blocker/decision, or when no next peer exists.`,
-      `- Start your final completion post with \`[done]\` right after the \`@mention\` (e.g. \`@${info.spawnedBy} [done] <summary>\`) so the board distinguishes finished tasks from interim updates.`,
-      `- Reference earlier board posts by \`#seq\` (e.g. \`#${info.boardSeq}\`) rather than repeating them; use \`swarm_read({ since })\` to read missed posts and \`swarm_wait({ since })\` to wait for the next mention instead of polling.`,
+      '### Execution & Reporting Rules',
+      '- Stay strictly within your assigned scope; do not edit files owned by other workers.',
       ...(info.workspaceMode !== 'inherit'
-        ? [`- Commit your changes in this isolated workspace (\`${info.workspacePath}\`) before reporting done; push to a remote only if explicitly asked.`]
+        ? [`- Before reporting done, \`git add && git commit\` your changes in \`${info.workspacePath}\` (push to a remote only if explicitly asked).`]
         : []),
-      `- You can inspect teammates with \`swarm({ action: "status" })\` or spawn helpers for sub-tasks with \`swarm({ action: "add", ... })\` (you may manage only helpers you added).`,
+      `- Report handoffs and completion on the board via \`swarm_post\`. Put \`[done]\` right after the \`@mention\` (never at the end), e.g.: ${doneExample}`,
+      '- After calling `swarm_post` with your handoff or `[done]` report, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait`.',
+      `- Cite earlier posts by \`#seq\` (e.g. \`#${info.boardSeq}\`) and call \`swarm_read({ seqs: [...] })\` or \`swarm_read({ since: 0 })\` if you need earlier board history. Do not spawn sub-helpers unless your assignment requires it.`,
     ]
     if (info.coldForkContext) {
       const cf = info.coldForkContext
@@ -2151,20 +2186,19 @@ export class SwarmService {
         lines.push(`Handover note: ${cf.handoverNote}`)
       }
       if (cf.sourceBrief) {
-        lines.push(`Previous brief: ${cf.sourceBrief.slice(0, 600)}`)
+        const clippedBrief = cf.sourceBrief.length > 600 ? `${cf.sourceBrief.slice(0, 600)}...` : cf.sourceBrief
+        lines.push(`Previous brief: ${clippedBrief}`)
       }
       if (cf.sourcePosts.length > 0) {
         lines.push(
-          ...cf.sourcePosts.map(p => `[#${p.seq}] @${p.author}: ${p.content.slice(0, 320)}`),
+          ...cf.sourcePosts.map(p => {
+            const snippet = p.content.length > 320
+              ? `${p.content.slice(0, 320)}... [truncated; call swarm_read({ seqs: [${p.seq}] })]`
+              : p.content
+            return `[#${p.seq}] @${p.author}: ${snippet}`
+          }),
         )
       }
-    }
-    if (info.recentPosts.length > 1) {
-      lines.push(
-        '',
-        '### Recent Shared Board Context',
-        ...info.recentPosts.slice(0, -1).map(p => `[#${p.seq}] @${p.author}: ${p.content.slice(0, 300)}`),
-      )
     }
     return lines.join('\n')
   }
@@ -2245,7 +2279,6 @@ export class SwarmService {
       members: patchMember(current.members, name, ({ lastError: _err, waitSince: _ws, doneSeq: _ds, ...rest }) => ({
         ...rest,
         phase: 'running' as SwarmMemberPhase,
-        failureCount: 0,
         wakeMode: 'working',
       })),
     }))
@@ -2297,15 +2330,16 @@ export class SwarmService {
 
     this.recordMemberFailed(root, workerName, stopReason, errorMessage)
 
+    const updatedFailureCount = this.stateOf(root.session).members.find(m => m.name === workerName)?.failureCount ?? 1
     const ownerName = member.spawnedBy ?? COORDINATOR_NAME
     const owner = state.members.find(m => m.name === ownerName && !m.killed)
     const mentions = owner ? [owner.name] : []
     const clipped = errorMessage.trim().slice(0, 300)
+    const recoveryHint = updatedFailureCount >= 2
+      ? `Repeated failures (${updatedFailureCount}x) — prefer \`swarm({ action: "replace", name: "${workerName}" })\` (0 net slots, preserves workspace; optionally switch \`model\`) instead of retrying \`resume\`, or \`swarm({ action: "kill", name: "${workerName}" })\` if unneeded.`
+      : `Try \`swarm({ action: "resume", name: "${workerName}" })\` first (0 extra slots), use \`swarm({ action: "replace", name: "${workerName}" })\` to hand off to a fresh worker (0 net slots, preserves workspace), or \`swarm({ action: "kill", name: "${workerName}" })\` to free the slot.`
     const alertContent =
-      `@${owner?.name ?? COORDINATOR_NAME} Worker @${workerName} stopped abnormally (${stopReason}): ${clipped}. `
-      + `Use \`swarm({ action: "resume", name: "${workerName}" })\` to retry in place, `
-      + `\`swarm({ action: "replace", name: "${workerName}" })\` to hand off to a fresh worker (0 net slots), `
-      + `or \`swarm({ action: "kill", name: "${workerName}" })\` to free the slot.`
+      `@${owner?.name ?? COORDINATOR_NAME} Worker @${workerName} stopped abnormally (${stopReason}): ${clipped}. ${recoveryHint}`
 
     const post = this.appendBoardPost(root, {
       author: 'system',
@@ -2423,13 +2457,17 @@ export class SwarmService {
           const target = activeMembers.find(m => m.name === targetName)
           if (!target) continue
           const targetState = this.computeMemberState(target)
+          const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
+          const mirrorHint = target.role === 'coordinator'
+            ? `(Board head is now #${post.seq}. Judge this update: assign follow-up work via \`swarm_post\`, land/merge and \`kill\` finished workers, or post \`[done] <summary>\` (no \`@\`) and report to the user if all work is complete.)`
+            : `(You were @mentioned as @${targetName} at #${post.seq}. Act on this, post your update via \`swarm_post\` — use \`@${targetOwner} [done] <summary>\` if finished — then end your turn.)`
           try {
             await this.ctx.subagents.sendMessage(
               workerAgent,
               target.sessionId,
               [{
                 type: 'text',
-                text: `[Swarm Board #${post.seq}] @${member.name} reported:\n\n${content}`,
+                text: `[Swarm Board #${post.seq}] @${member.name} reported:\n\n${content}\n\n${mirrorHint}`,
               }],
               { signal: new AbortController().signal },
             )
@@ -2480,7 +2518,10 @@ export class SwarmService {
         const seqList = unreadMentions.map(p => `#${p.seq} (@${p.author})`).join(', ')
         const preview = unreadMentions
           .slice(-3)
-          .map(p => `[#${p.seq}] @${p.author}: ${p.content.slice(0, 240)}`)
+          .map(p => {
+            const snippet = p.content.length > 240 ? `${p.content.slice(0, 240)}...` : p.content
+            return `[#${p.seq}] @${p.author}: ${snippet}`
+          })
           .join('\n')
 
         try {
@@ -2491,7 +2532,7 @@ export class SwarmService {
               type: 'text',
               text: `[Swarm Park Guard] You ended your turn with unread board message(s) mentioning you: ${seqList}.\n\n`
                 + `${preview}\n\n`
-                + `Read full context with \`swarm_read({ since: ${lastRead} })\` and reply via \`swarm_post\` if action is needed.`,
+                + `Read full context with \`swarm_read({ since: ${lastRead} })\`, reply via \`swarm_post\` if action is needed, then end your turn.`,
             }],
             { signal: new AbortController().signal },
           )

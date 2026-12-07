@@ -66,21 +66,20 @@ function asBoolean(value: unknown): boolean | undefined {
 export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): void {
   const swarmTool: DshToolDefinition = {
     name: 'swarm',
-    description:
-      'Manage the multi-agent Swarm on the shared message board. '
-      + 'ONLY call this tool when the user explicitly invoked `/swarm`, explicitly asked for a multi-agent swarm, or this session already has an active swarm. NEVER start or inspect a swarm on your own. '
-      + 'Actions: '
-      + '`add` spawns one or more workers (single `name`, homogeneous `n`, or sharded `tasks[]`) and posts `brief` publicly as an @mention; a worker starts fresh and sees nothing of this conversation unless `fork` is set, so `brief` must state what it owns, must not touch, and what done looks like; '
-      + 'pass `workspace: "share"` for authors editing/building in parallel (isolated git worktree starting from `HEAD`; uncommitted working-tree edits are not copied), `"branch"` for an isolated clone, or omit (`"inherit"`) for readers and verifiers; '
-      + 'pass `fork: "<member>"` (or `"coordinator"`) to inherit that member\'s conversation history; '
-      + 'leave `model` unset to run on your own model unless the user asks for another; '
-      + '`status` lists every member, its model, workspace, cursors (`lastReadSeq`, `unread`), live state (`working`, `waiting`, `stopped`, `killed`), health (`phase`, `lastError`, `doneSeq`), reclaimable slots, and any stall warning (optionally pass `since` to inspect board posts after `#since`); '
-      + '`models` lists available LLM routes (`all: true` for full catalog); '
-      + '`model` hot-switches a waiting worker (or yourself) to another model while preserving conversation history — use when a member hits quota/capacity/model issues or the user asks (state `reason`), never `kill` and `add` instead; '
-      + '`resume` revives a `stopped`, `failed`, or idle worker in place (0 extra slots, keeping its session and workspace; optionally pass `message` or `model`); '
-      + '`replace` atomically retires a live worker (typically `failed`/`stopped`) and spawns a fresh replacement (auto-named `<name>-2` or `new_name`) with board handover and inherited `share`/`branch` workspace by default (`preserve_workspace: true`) at **0 net slots** (works even at full worker capacity); '
-      + '`kill` permanently retires one or more workers (`name` or shard group prefix like `coder`, batch `names[]`, or `filter: "done" | "failed" | "stopped"`) to free worker slots and delete isolated workspaces (protects dirty/unmerged `share`/`branch` worktrees unless `force: true`; land/merge first; keep `waiting` workers if more follow-up work is coming, but proactively `kill` finished `[done]` or unneeded failed workers so slots never fill up; killing a worker does NOT kill helpers it added; killed names cannot be reused); '
-      + '`title` names the swarm for the UI (coordinator only).',
+    description: [
+      'Manage the multi-agent Swarm on the shared message board.',
+      'ONLY call this tool when the user explicitly invoked `/swarm`, explicitly asked for a multi-agent swarm, or this session already has an active swarm. NEVER start or inspect a swarm on your own; use the regular `subagent` tool for ordinary single-task delegation.',
+      'For posting, reading, or waiting on the board, use `swarm_post`, `swarm_read`, or `swarm_wait` (not this tool).',
+      'Actions:',
+      '- `title` (required: `title`): set a short swarm title for the UI (coordinator only).',
+      '- `add` (required: `name`, `brief`; optional: `workspace`, `fork`, `tasks` or `n`, `model`, `provider`): spawn worker(s) and post `brief` publicly as `@name`. Workers start fresh and see nothing of this conversation unless `fork` is set, so `brief` must state owned files, what not to touch, key context, and done criteria. Use `workspace: "share"` for parallel authors (isolated git worktree from `HEAD`; uncommitted edits are not copied), `"branch"` for an isolated clone, or omit (`"inherit"`) for readers/verifiers. Leave `model` and `provider` unset unless the user explicitly asked.',
+      '- `status` (optional: `since`): list members, live states (`working`, `waiting`, `stopped`, `killed`), health (`phase`, `lastError`, `doneSeq`), unread counts, reclaimable slots, stall warnings, and recent posts.',
+      '- `resume` (required: `name`; optional: `message`, `model`): revive a `stopped`, `failed`, or idle worker in place at 0 extra slots, keeping its session and workspace.',
+      '- `replace` (required: `name`; optional: `new_name`, `brief`, `model`, `preserve_workspace`, `provider`): atomically retire a failed/stopped worker and spawn a fresh replacement with board handover and inherited `share`/`branch` workspace by default (`preserve_workspace: true`) at 0 net slots (works even at full worker capacity).',
+      '- `kill` (required: `name`, `names`, or `filter`; optional: `force`): permanently retire worker(s), free slots, and remove isolated workspaces. Refuses to delete dirty/unmerged workspaces unless `force: true`. Land/merge first; killing a worker does NOT kill helpers it added; killed names cannot be reused.',
+      '- `model` (required: `model`; optional: `name`, `reason`): switch a `waiting` worker\'s (or your own) model while preserving conversation history. Use only when the user asks or a model fails — never `kill` and `add` instead.',
+      '- `models` (optional: `all`): list available LLM models. Do not call unless the user asks for a specific model or you need to recover a failing model.',
+    ].join('\n'),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -93,7 +92,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         },
         name: {
           type: 'string',
-          description: 'Worker roster name (lowercase a-z, 0-9, -, _, max 24 chars) for add, model, resume, replace, or kill.',
+          description: 'Worker roster name (lowercase a-z, 0-9, and "-", starting with a letter, e.g. "parser", "auth-fix", "verifier"; max 24 chars) for add, model, resume, replace, or kill.',
         },
         names: {
           type: 'array',
@@ -106,7 +105,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         },
         brief: {
           type: 'string',
-          description: 'Public assignment posted on the board for `add` (or optional updated assignment for `replace`).',
+          description: 'For `add` (required) or `replace` (optional): self-contained public assignment posted on the board — state owned files, what not to touch, key context, and done criteria.',
         },
         message: {
           type: 'string',
@@ -114,12 +113,12 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         },
         model: {
           type: 'string',
-          description: 'Model route (`provider/model`, model id, or display name) for `add`, `model`, `resume`, or `replace`.',
+          description: 'Optional model route (`provider/model`, model id, or display name) for `add`, `model`, `resume`, or `replace`. Leave unset unless the user explicitly asks or a worker\'s model failed.',
         },
         workspace: {
           type: 'string',
           enum: ['inherit', 'share', 'branch'],
-          description: 'Workspace mode for `add`: inherit (shared cwd), share (git worktree), branch (isolated clone).',
+          description: 'For `add`: "inherit" (default, shared cwd for readers/verifiers), "share" (isolated git worktree from HEAD for parallel authors), or "branch" (isolated local git clone).',
         },
         preserve_workspace: {
           type: 'boolean',
@@ -132,7 +131,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         },
         force: {
           type: 'boolean',
-          description: 'For `kill`: force-delete isolated workspaces even if they have uncommitted changes or unmerged commits (default false).',
+          description: 'For `kill`: DANGER — permanently discards uncommitted files or unmerged commits in isolated workspaces (default false). Only set true if intentionally throwing away a worker\'s changes.',
         },
         fork: {
           type: 'string',
@@ -150,7 +149,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         },
         provider: {
           type: 'string',
-          description: 'Optional DSH subagent backend provider (default `spawn`, or `fork`, `codex`, `claude-code`, `acp`).',
+          description: 'Optional DSH subagent backend provider (`spawn`, `fork`, `codex`, `claude-code`, `acp`). Leave unset (defaults to `spawn`, or `fork` when `fork` is set) unless the user explicitly asks for an external backend.',
         },
         all: {
           type: 'boolean',
@@ -273,7 +272,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           const summary = spawned
             .map(m => `- @${m.name} [${m.state}] model=${m.modelLabel} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} cwd=${m.workspacePath}`)
             .join('\n')
-          return `Spawned ${spawned.length} worker(s) (${view.liveWorkers}/${view.maxLiveWorkers} live):\n${summary}`
+          return `Spawned ${spawned.length} worker(s) (${view.liveWorkers}/${view.maxLiveWorkers} live). Board head is now #${view.head} (pass since: ${view.head} to swarm_wait).\n${summary}`
         }
 
         case 'model': {
@@ -352,10 +351,12 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
 
   const swarmPostTool: DshToolDefinition = {
     name: 'swarm_post',
-    description:
-      'Post a public message to the Swarm shared message board. '
-      + '`@<member>` is a wakeup doorbell, never a CC (every @mention wakes that agent and costs it a turn). '
-      + 'Include `@<member>` (exact name like `@coordinator`, `@worker-1`, shard group prefix like `@coder` for `coder-1..k`, or `@all` only for genuine swarm-wide rules/decisions, not routine status) to wake sleeping/waiting members or steer active ones.',
+    description: [
+      'Post a public message to the Swarm shared message board. ONLY use when a Swarm is already active.',
+      '`@<name>` is a wakeup doorbell, never a CC (every `@mention` wakes that agent and costs it a turn).',
+      'Tag only the member(s) who must act next (`@coordinator`, `@worker-name`, shard prefix `@coder`, or `@all` strictly for swarm-wide rules/decisions — never for routine status).',
+      'When reporting task completion, place `[done]` right after the `@mention` (e.g. `@coordinator [done] <summary>`).',
+    ].join(' '),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -386,10 +387,11 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
 
   const swarmReadTool: DshToolDefinition = {
     name: 'swarm_read',
-    description:
-      'Read messages from the full append-only Swarm message board, oldest first, and advance your `lastReadSeq` cursor. '
-      + 'Pass `since` to read only messages posted after a sequence number, or `seqs` to read specific `#seq` references (ignoring `since` and `limit`). '
-      + 'Without `since` or `seqs`, returns the most recent messages.',
+    description: [
+      'Read messages from the full append-only Swarm message board, oldest first, and advance your `lastReadSeq` cursor. ONLY use when a Swarm is already active.',
+      'Pass `since` to read only messages posted after a sequence number (`since: 0` reads from the beginning), or `seqs` to fetch exact `#seq` references (ignoring `since` and `limit`).',
+      'Without `since` or `seqs`, returns the most recent messages.',
+    ].join(' '),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -447,11 +449,12 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
 
   const swarmWaitTool: DshToolDefinition = {
     name: 'swarm_wait',
-    description:
-      'Block the current turn until another swarm member posts a relevant message after `since` (instead of polling `swarm({ action: "status" })`). '
-      + 'If a matching post already arrived after `since`, returns immediately (`wait_check` prevents lost wakeups). '
-      + 'Pass the highest `#seq` you have actually seen as `since` (not the board head) so messages posted while you were working are not missed. '
-      + 'Note: in DSH this tool holds the current turn open until woken or interrupted.',
+    description: [
+      'Block the current turn until another swarm member posts a relevant message after `since` (use instead of polling `swarm({ action: "status" })`). ONLY use when a Swarm is already active.',
+      'Returns the matching board `messages` directly (no need to call `swarm_read` afterward for the same range) and returns immediately if a matching post already arrived after `since`.',
+      'Pass the highest `#seq` you have actually seen as `since` (not a guessed future seq).',
+      'IMPORTANT (DSH behavior): this holds your current turn open until woken. Workers should NOT call `swarm_wait` after finishing — call `swarm_post` and end your turn instead so you enter `waiting` cleanly. Coordinator: use `swarm_wait` only when waiting silently for worker updates inside the same turn; if replying to the user, just end your turn.',
+    ].join(' '),
     parameters: {
       type: 'object',
       additionalProperties: false,

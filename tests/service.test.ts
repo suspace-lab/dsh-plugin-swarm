@@ -636,34 +636,96 @@ describe('SwarmService end-to-end integration', () => {
     expect(pageBody.data.offset).toBe(0)
   })
 
-  it('splits coordinator vs worker prompt playbooks and enforces Antigravity swarm guardrails', async () => {
+  it('splits coordinator vs worker prompt playbooks and enforces Antigravity + DeepSeek/DSH guardrails', async () => {
     const host = createMockHost()
     await apply(host.ctx, { enableWorkspaces: false })
 
     const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const readTool = host.tools.get('swarm_read')!
+    const waitTool = host.tools.get('swarm_wait')!
+
     expect(swarmTool.description).toContain('NEVER start or inspect a swarm on your own')
+    expect(postTool.description).toContain('ONLY use when a Swarm is already active')
+    expect(readTool.description).toContain('ONLY use when a Swarm is already active')
+    expect(waitTool.description).toContain('ONLY use when a Swarm is already active')
+    expect(waitTool.description).toContain('Workers should NOT call `swarm_wait` after finishing')
 
     const inactivePrompt = host.getPrompt(host.root)
     expect(inactivePrompt).toContain('Never start or inspect a swarm on your own')
+    expect(inactivePrompt).toContain('subagent')
 
     const signal = new AbortController().signal
-    await swarmTool.execute(
+    const addOut = await swarmTool.execute(
       { action: 'add', name: 'parser', brief: 'Own src/parser.ts and report [done] when tests pass.' },
       { agent: host.root, signal },
-    )
+    ) as string
+    expect(addOut).toContain('Board head is now #1 (pass since: 1 to swarm_wait)')
+
     const parser = [...host.agents.values()].find(a => a.id.includes('parser'))!
+
+    // Post a long message mentioning @coordinator to verify truncation hint + role-aware mention footer + Stall Warning
+    const longBody = `@coordinator ${'x'.repeat(320)}`
+    await postTool.execute({ message: longBody }, { agent: parser, signal })
+    const coordMention = host.sentMessages.find(m => m.targetId === host.root.id && m.text.includes('Swarm Board #2'))
+    expect(coordMention?.text).toContain('Judge this update')
+    expect(coordMention?.text).not.toContain('do NOT call `swarm_wait`')
+
+    // Coordinator mentions @parser -> worker receives worker-specific end-turn footer
+    await postTool.execute({ message: '@parser Please run parser tests.' }, { agent: host.root, signal })
+    const workerMention = host.sentMessages.find(m => m.targetId === parser.id && m.text.includes('Swarm Board #3'))
+    expect(workerMention?.text).toContain('do NOT call `swarm_wait` after finishing')
 
     const coordPrompt = host.getPrompt(host.root)
     expect(coordPrompt).toContain('### Coordinator Playbook')
     expect(coordPrompt).not.toContain('### Worker Playbook')
     expect(coordPrompt).toContain('Do not do the technical work')
     expect(coordPrompt).toContain('[done] <summary>')
+    expect(coordPrompt).toContain('[truncated; call swarm_read({ seqs: [2] })]')
+    // Static playbook MUST precede dynamic Live Swarm State & Swarm Roster for prefix KV-cache reuse
+    expect(coordPrompt.indexOf('### Coordinator Playbook')).toBeLessThan(coordPrompt.indexOf('### Live Swarm State'))
+    expect(coordPrompt.indexOf('### Shared Message Board Rules')).toBeLessThan(coordPrompt.indexOf('### Swarm Roster'))
+    // Coordinator system prompt surfaces Stall Warning when all members are idle with unread mention
+    expect(coordPrompt).toContain('**Stall Warning**:')
 
     const workerPrompt = host.getPrompt(parser)
     expect(workerPrompt).toContain('### Worker Playbook')
     expect(workerPrompt).not.toContain('### Coordinator Playbook')
     expect(workerPrompt).toContain('Stay in your lane')
     expect(workerPrompt).toContain('@coordinator [done] <summary>')
+    expect(workerPrompt).toContain('do NOT call `swarm_wait`')
+    expect(workerPrompt.indexOf('### Worker Playbook')).toBeLessThan(workerPrompt.indexOf('### Live Swarm State'))
+    expect(workerPrompt).not.toContain('**Stall Warning**:')
+
+    // Repeated crashes after resume escalate alert guidance from `resume` to `replace`
+    host.emit('subagent/end', {
+      runId: 'run-fail-1',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: parser.id,
+      local: true,
+      stopReason: 'error',
+      lastAssistantMessage: [],
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    await swarmTool.execute({ action: 'resume', name: 'parser' }, { agent: host.root, signal })
+    host.emit('subagent/start', { id: parser.id })
+    host.emit('subagent/end', {
+      runId: 'run-fail-2',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: parser.id,
+      local: true,
+      stopReason: 'error',
+      lastAssistantMessage: [],
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const statusAfterSecondFail = JSON.parse(await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string)
+    const repeatedAlert = statusAfterSecondFail.recentPosts.find((p: any) =>
+      p.author === 'system' && p.content.includes('Repeated failures (2x)'),
+    )
+    expect(repeatedAlert).toBeDefined()
+    expect(repeatedAlert.content).toContain('prefer `swarm({ action: "replace"')
   })
 
   it('supports forking a killed/stopped worker via board-history handover when unloaded from memory', async () => {
