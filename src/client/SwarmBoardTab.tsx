@@ -109,17 +109,23 @@ function EditableTitle({ title, onRename }: { readonly title: string; readonly o
 }
 
 export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProps): React.ReactElement {
-  const { view, error, refreshing, loadingEarlier, refresh, applyView, loadEarlier, setError } = useSwarmState(sessionId)
+  const { view, error, refreshing, loadingEarlier, refresh, applyView, loadEarlier, loadToSeq, setError } = useSwarmState(sessionId)
   const now = useNow()
 
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
   const [showAdd, setShowAdd] = useState(false)
   const [filterMember, setFilterMember] = useState<string | null>(null)
   const [search, setSearch] = useState('')
+  const [highlightSeq, setHighlightSeq] = useState<number | null>(null)
   const [prefs, setPrefs] = useState<UiPrefs>(readPrefs)
   const deferredSearch = useDeferredValue(search.trim())
   const composerRef = useRef<ComposerHandle | null>(null)
   const searchRef = useRef<HTMLInputElement | null>(null)
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => () => {
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
+  }, [])
 
   const updatePrefs = useCallback((patch: Partial<UiPrefs>) => {
     setPrefs(prev => {
@@ -192,6 +198,19 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
 
   const handleMention = useCallback((name: string) => { composerRef.current?.insertMention(name) }, [])
   const handleFilter = useCallback((name: string | null) => { setFilterMember(name) }, [])
+  const handleSeqClick = useCallback((seq: number) => {
+    const inVisible = visiblePosts.some(p => p.seq === seq)
+    if (!inVisible) {
+      if (filterMember) setFilterMember(null)
+      if (search) setSearch('')
+      if (!prefs.showEvents) updatePrefs({ showEvents: true })
+    }
+    void loadToSeq(seq).then(() => {
+      setHighlightSeq(seq)
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
+      flashTimerRef.current = setTimeout(() => { setHighlightSeq(null) }, 1800)
+    })
+  }, [visiblePosts, filterMember, search, prefs.showEvents, updatePrefs, loadToSeq])
   const handleKill = useCallback((name: string) => {
     void runAction(name, () => postSwarmAction({ sessionId, action: 'kill', name }))
   }, [runAction, sessionId])
@@ -328,7 +347,7 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
         >
           <AddWorkerSheet
             models={models}
-            forkable={activeMembers.map(m => m.name)}
+            forkable={members.map(m => m.name)}
             remainingSlots={remainingSlots}
             busy={pending.has('add')}
             onSubmit={handleAdd}
@@ -399,6 +418,11 @@ export function SwarmBoardTab({ sessionId, variant = 'pane' }: SwarmBoardTabProp
         filterKey={filterKey}
         now={now}
         onMentionClick={handleFilter}
+        onSeqClick={handleSeqClick}
+        highlightSeq={highlightSeq}
+        unreadAfterSeq={(filterMember
+          ? members.find(m => m.name === filterMember)?.lastReadSeq
+          : members.find(m => m.role === 'coordinator')?.lastReadSeq)}
         emptyHint={filtering
           ? <>No messages match. <button type="button" className="sw-link-btn" onClick={() => { setFilterMember(null); setSearch('') }}>Clear filters</button></>
           : <>The board is quiet. Post below and <code>@mention</code> a member to wake them.</>}

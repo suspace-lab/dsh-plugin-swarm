@@ -659,6 +659,46 @@ const CSS_TEXT = `
   cursor: pointer;
 }
 .sw-mention:hover { background: color-mix(in srgb, var(--sw-accent) 22%, transparent); }
+.sw-seq-ref {
+  appearance: none;
+  display: inline;
+  border: 0;
+  padding: 0 4px;
+  margin: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--sw-fg) 8%, transparent);
+  color: var(--sw-muted) !important;
+  font-family: var(--sw-mono);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.sw-seq-ref:hover {
+  background: var(--sw-accent-soft);
+  color: var(--sw-accent) !important;
+}
+.sw-post.is-flash,
+.sw-event.is-flash {
+  background: color-mix(in srgb, var(--sw-accent) 16%, transparent);
+  transition: background 0.35s ease;
+}
+.sw-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--sw-accent);
+}
+.sw-unread-divider-line {
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--sw-accent) 45%, transparent);
+}
+.sw-unread-divider-label { flex-shrink: 0; }
 .sw-hl {
   background: color-mix(in srgb, #facc15 45%, transparent);
   color: inherit;

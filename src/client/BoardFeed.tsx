@@ -11,12 +11,15 @@ export interface BoardFeedProps {
   readonly filterKey: string
   readonly now: number
   readonly onMentionClick: (name: string) => void
+  readonly onSeqClick?: (seq: number) => void
+  readonly highlightSeq?: number | null
+  readonly unreadAfterSeq?: number
   readonly emptyHint: React.ReactNode
 }
 
 const GROUP_WINDOW_MS = 5 * 60_000
 const BOTTOM_THRESHOLD = 56
-const MENTION_SPLIT = /(@[a-z0-9][a-z0-9_-]{0,23})/gi
+const INLINE_TOKEN_RE = /(^|[\s(\[{,:;>])(@[a-z0-9][a-z0-9_-]{0,23}|#[1-9]\d{0,6})(?=$|[\s)\]}.,:;!?<])/gi
 const EVENT_KINDS = new Set(['system', 'model-switch', 'kill'])
 
 function escapeRegExp(s: string): string {
@@ -31,33 +34,76 @@ function highlight(text: string, query: string, keyBase: string): React.ReactNod
   ))
 }
 
-function renderContent(content: string, query: string, onMention: (name: string) => void): React.ReactNode {
-  const parts = content.split(MENTION_SPLIT)
-  return parts.map((part, idx) => {
-    if (idx % 2 === 1) {
-      const name = part.slice(1).toLowerCase()
-      return (
+function renderContent(
+  content: string,
+  query: string,
+  onMention: (name: string) => void,
+  onSeq?: (seq: number) => void,
+): React.ReactNode {
+  const nodes: React.ReactNode[] = []
+  let lastIndex = 0
+  let tokenIdx = 0
+  INLINE_TOKEN_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = INLINE_TOKEN_RE.exec(content)) !== null) {
+    const prefix = match[1] ?? ''
+    const token = match[2] ?? ''
+    const tokenStart = match.index + prefix.length
+    if (tokenStart > lastIndex) {
+      nodes.push(
+        <React.Fragment key={`t-${tokenIdx}`}>
+          {highlight(content.slice(lastIndex, tokenStart), query, `t-${tokenIdx}`)}
+        </React.Fragment>,
+      )
+    }
+    if (token.startsWith('@')) {
+      const name = token.slice(1).toLowerCase()
+      nodes.push(
         <button
-          key={idx}
+          key={`m-${tokenIdx}`}
           type="button"
           className="sw-mention"
           onClick={() => { if (name !== 'all') onMention(name) }}
           title={name === 'all' ? 'Everyone' : `Filter by @${name}`}
         >
-          {highlight(part, query, String(idx))}
-        </button>
+          {highlight(token, query, `m-${tokenIdx}`)}
+        </button>,
+      )
+    } else if (token.startsWith('#')) {
+      const seq = Number.parseInt(token.slice(1), 10)
+      nodes.push(
+        <button
+          key={`s-${tokenIdx}`}
+          type="button"
+          className="sw-seq-ref"
+          onClick={() => { onSeq?.(seq) }}
+          title={`Jump to #${seq}`}
+        >
+          {highlight(token, query, `s-${tokenIdx}`)}
+        </button>,
       )
     }
-    return <React.Fragment key={idx}>{highlight(part, query, String(idx))}</React.Fragment>
-  })
+    lastIndex = tokenStart + token.length
+    tokenIdx += 1
+  }
+  if (lastIndex < content.length) {
+    nodes.push(
+      <React.Fragment key={`tail-${tokenIdx}`}>
+        {highlight(content.slice(lastIndex), query, `tail-${tokenIdx}`)}
+      </React.Fragment>,
+    )
+  }
+  return nodes.length > 0 ? nodes : highlight(content, query, '0')
 }
 
 interface PostItemProps {
   readonly post: SwarmBoardPost
   readonly continued: boolean
+  readonly flashed: boolean
   readonly query: string
   readonly now: number
   readonly onMention: (name: string) => void
+  readonly onSeq?: (seq: number) => void
 }
 
 const EVENT_LABEL: Record<string, string> = {
@@ -66,14 +112,19 @@ const EVENT_LABEL: Record<string, string> = {
   kill: 'Killed',
 }
 
-const PostItem = memo(function PostItem({ post, continued, query, now, onMention }: PostItemProps): React.ReactElement {
+const PostItem = memo(function PostItem({ post, continued, flashed, query, now, onMention, onSeq }: PostItemProps): React.ReactElement {
   if (EVENT_KINDS.has(post.kind)) {
     return (
-      <div className="sw-event" data-kind={post.kind} title={`#${post.seq} · ${formatFull(post.timestamp)}`}>
+      <div
+        className={cx('sw-event', flashed && 'is-flash')}
+        data-kind={post.kind}
+        data-seq={post.seq}
+        title={`#${post.seq} · ${formatFull(post.timestamp)}`}
+      >
         <span className="sw-event-line" />
         <span className="sw-event-body">
           <span className="sw-event-tag">{EVENT_LABEL[post.kind] ?? post.kind}</span>
-          <span className="sw-event-text">{renderContent(post.content, query, onMention)}</span>
+          <span className="sw-event-text">{renderContent(post.content, query, onMention, onSeq)}</span>
           <span className="sw-event-time">{formatRelative(post.timestamp, now)}</span>
         </span>
         <span className="sw-event-line" />
@@ -83,9 +134,10 @@ const PostItem = memo(function PostItem({ post, continued, query, now, onMention
 
   return (
     <article
-      className={cx('sw-post', continued && 'is-continued')}
+      className={cx('sw-post', continued && 'is-continued', flashed && 'is-flash')}
       data-kind={post.kind}
       data-role={post.authorRole}
+      data-seq={post.seq}
     >
       <div className="sw-post-gutter">
         {continued
@@ -106,7 +158,7 @@ const PostItem = memo(function PostItem({ post, continued, query, now, onMention
           </header>
         )}
         <div className={cx('sw-post-body', post.kind === 'brief' && 'sw-post-brief')}>
-          {renderContent(post.content, query, onMention)}
+          {renderContent(post.content, query, onMention, onSeq)}
         </div>
       </div>
     </article>
@@ -114,7 +166,20 @@ const PostItem = memo(function PostItem({ post, continued, query, now, onMention
 })
 
 export function BoardFeed(props: BoardFeedProps): React.ReactElement {
-  const { posts, hasEarlier, loadingEarlier, onLoadEarlier, query, filterKey, now, onMentionClick, emptyHint } = props
+  const {
+    posts,
+    hasEarlier,
+    loadingEarlier,
+    onLoadEarlier,
+    query,
+    filterKey,
+    now,
+    onMentionClick,
+    onSeqClick,
+    highlightSeq,
+    unreadAfterSeq,
+    emptyHint,
+  } = props
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const atBottomRef = useRef(true)
   const prevRef = useRef<{ first?: number; last?: number; len: number; height: number; key: string }>({ len: 0, height: 0, key: '' })
@@ -165,6 +230,15 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
     prevRef.current = { first, last, len: posts.length, height: el.scrollHeight, key: filterKey }
   }, [posts, filterKey])
 
+  // Scroll to a targeted `#seq` post when jumped to via a sequence reference pill.
+  useLayoutEffect(() => {
+    if (!highlightSeq || !scrollRef.current) return
+    const target = scrollRef.current.querySelector<HTMLElement>(`[data-seq="${highlightSeq}"]`)
+    if (!target) return
+    atBottomRef.current = false
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [highlightSeq, posts])
+
   // Stay pinned to the latest message when the feed's viewport shrinks or grows
   // (e.g. the composer auto-grows while typing a multi-line message).
   useLayoutEffect(() => {
@@ -176,6 +250,10 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
     ro.observe(el)
     return () => { ro.disconnect() }
   }, [])
+
+  const showUnreadDividerSeq = unreadAfterSeq && unreadAfterSeq > 0
+    ? posts.find((p, i) => p.seq > unreadAfterSeq && (i === 0 || posts[i - 1]!.seq <= unreadAfterSeq))?.seq
+    : undefined
 
   return (
     <div className="sw-feed-wrap">
@@ -192,20 +270,32 @@ export function BoardFeed(props: BoardFeedProps): React.ReactElement {
         ) : (
           posts.map((post, i) => {
             const prev = posts[i - 1]
-            const continued = !!prev
+            const showDivider = post.seq === showUnreadDividerSeq
+            const continued = !showDivider
+              && !!prev
               && prev.author === post.author
               && prev.kind === 'message'
               && post.kind === 'message'
               && post.timestamp - prev.timestamp < GROUP_WINDOW_MS
             return (
-              <PostItem
-                key={post.id}
-                post={post}
-                continued={continued}
-                query={query}
-                now={now}
-                onMention={onMentionClick}
-              />
+              <React.Fragment key={post.id}>
+                {showDivider && (
+                  <div className="sw-unread-divider" role="separator" aria-label="Unread messages">
+                    <span className="sw-unread-divider-line" />
+                    <span className="sw-unread-divider-label">New</span>
+                    <span className="sw-unread-divider-line" />
+                  </div>
+                )}
+                <PostItem
+                  post={post}
+                  continued={continued}
+                  flashed={highlightSeq === post.seq}
+                  query={query}
+                  now={now}
+                  onMention={onMentionClick}
+                  onSeq={onSeqClick}
+                />
+              </React.Fragment>
             )
           })
         )}

@@ -10,9 +10,9 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, readdir, rm, rmdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { SwarmWorkspaceMode } from '../shared/types.ts'
 
@@ -131,4 +131,70 @@ export async function cleanupWorkerWorkspace(options: {
   const workerRepoRoot = (await findGitRepoRoot(workspacePath)) ?? workspacePath
   await rm(workerRepoRoot, { recursive: true, force: true }).catch(() => undefined)
   return !existsSync(workerRepoRoot)
+}
+
+export interface OrphanWorkspaceCleanupResult {
+  readonly removed: readonly string[]
+  readonly failed: readonly string[]
+}
+
+/**
+ * Sweep orphaned swarm worktrees / clones for a session that are no longer referenced
+ * by any active (non-killed) member, then run `git worktree prune`.
+ */
+export async function cleanupOrphanWorkspaces(options: {
+  readonly sessionId: string
+  readonly baseCwd: string
+  readonly activeWorkspacePaths: ReadonlySet<string>
+  readonly workspaceRootDir?: string
+}): Promise<OrphanWorkspaceCleanupResult> {
+  const baseDir = options.workspaceRootDir ?? defaultWorkspaceBaseDir()
+  const sessionSeg = sanitizeSegment(options.sessionId.slice(0, 12))
+  const sessionDir = join(baseDir, sessionSeg)
+  if (!existsSync(sessionDir)) {
+    return { removed: [], failed: [] }
+  }
+
+  const normalizedActive = [...options.activeWorkspacePaths].map(p => resolve(p))
+  const isActiveRoot = (candidateRoot: string): boolean => {
+    const resolvedRoot = resolve(candidateRoot)
+    const prefix = resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`
+    return normalizedActive.some(active => active === resolvedRoot || active.startsWith(prefix))
+  }
+
+  const repoRoot = await findGitRepoRoot(options.baseCwd)
+  const entries = await readdir(sessionDir, { withFileTypes: true }).catch(() => [])
+  const removed: string[] = []
+  const failed: string[] = []
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const candidateRoot = join(sessionDir, entry.name)
+    if (isActiveRoot(candidateRoot)) continue
+
+    if (repoRoot !== undefined) {
+      await runGit(['worktree', 'remove', '--force', candidateRoot], repoRoot).catch(() => undefined)
+    }
+    if (existsSync(candidateRoot)) {
+      await rm(candidateRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
+
+    if (existsSync(candidateRoot)) {
+      failed.push(candidateRoot)
+    } else {
+      removed.push(candidateRoot)
+    }
+  }
+
+  if (repoRoot !== undefined) {
+    await runGit(['worktree', 'prune'], repoRoot).catch(() => undefined)
+  }
+
+  // Remove the session wrapper directory if it is now empty.
+  const remaining = await readdir(sessionDir).catch(() => [])
+  if (remaining.length === 0) {
+    await rmdir(sessionDir).catch(() => undefined)
+  }
+
+  return { removed, failed }
 }

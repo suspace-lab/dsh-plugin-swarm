@@ -75,6 +75,7 @@ export interface SwarmStateHandle {
   readonly refresh: (includeModels?: boolean) => Promise<void>
   readonly applyView: (next: SwarmView) => void
   readonly loadEarlier: () => Promise<void>
+  readonly loadToSeq: (seq: number) => Promise<void>
   readonly setError: (err: string | null) => void
 }
 
@@ -208,6 +209,30 @@ export function useSwarmState(sessionId: string): SwarmStateHandle {
     }
   }, [sessionId])
 
+  const loadToSeq = useCallback(async (targetSeq: number): Promise<void> => {
+    const cur = viewRef.current
+    if (!cur) return
+    if (cur.posts.some(p => p.seq === targetSeq)) return
+    const first = cur.posts[0]
+    if (!first || (cur.postsOffset ?? 0) <= 0 || targetSeq >= first.seq) return
+    setLoadingEarlier(true)
+    try {
+      const page = await fetchSwarmMessages(sessionId, { beforeSeq: first.seq, fromSeq: targetSeq, limit: 200 })
+      const latest = viewRef.current
+      if (!latest || latest.sessionId !== cur.sessionId) return
+      const head = latest.posts[0]?.seq ?? Infinity
+      const older = page.posts.filter(p => p.seq < head)
+      const merged: SwarmView = { ...latest, posts: [...older, ...latest.posts], postsOffset: page.offset }
+      sigRef.current = signatureOf(merged)
+      viewRef.current = merged
+      setView(merged)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoadingEarlier(false)
+    }
+  }, [sessionId])
+
   const manualRefresh = useCallback(async (includeModels = false) => {
     setRefreshing(true)
     try {
@@ -225,6 +250,7 @@ export function useSwarmState(sessionId: string): SwarmStateHandle {
     refresh: manualRefresh,
     applyView: commit,
     loadEarlier,
+    loadToSeq,
     setError,
   }
 }

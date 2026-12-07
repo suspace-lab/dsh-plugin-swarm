@@ -2,7 +2,9 @@
 
 > 附录性质，但定位是**工程对照**：每一行都给两侧证据，并说明"差距值不值得补"。
 > 证据纪律：**A 侧 = `~/.gemini/antigravity/builtin/**` 与 `language_server` 二进制字符串中的符号/常量**（可复现命令见 §0.3）；
-> **B 侧 = 本仓库 `src/**` 的行号**。凡未取到实证的，一律写"未找到"或标注【推断】。
+> **B 侧 = 本仓库 `src/**`**。凡未取到实证的，一律写"未找到"或标注【推断】。
+>
+> **状态说明（2026-12-07 同步）**：本文初稿基于早期 `projection.ts` / 2 工具版本撰写；随后 B 侧已完成一轮深度对齐（四工具、`SwarmStore` append-only 持久化、组前缀寻址、`swarm_wait` + 游标、轻量 Park Guard / stall 检测 / 限流、冷 fork 交接、孤儿 worktree 清理、前端增量轮询 + `#seq` 跳转高亮 + 未读分隔线、以及与 Antigravity 对齐的角色分流 prompt）。下文 §1 总览矩阵与 §4 改进清单已同步为**当前最新实现状态**；§2 保留初稿取证细节供历史对照。
 
 ---
 
@@ -66,20 +68,20 @@ grep -nE '...' src/host/*.ts src/shared/*.ts src/client/*.tsx
 
 ---
 
-## 1. 总览矩阵（结论先行）
+## 1. 总览矩阵（2026-12-07 最新状态）
 
-| # | 维度 | A 侧 | B 侧 | 判定 |
+| # | 维度 | A 侧 | B 侧（当前最新） | 判定 |
 |---|---|---|---|---|
-| 1 | 插件形态 | 内置 Go 子系统 + node UI sidecar | 外部 TS 插件（host/client） | 形态决定天花板；B 换可移植性 |
-| 2 | 工具面 | 4 工具（读/写/等/管）分离 | 2 工具收口（`swarm`/`swarm_post`） | B 省 token，丢"读+等" |
-| 3 | 消息板/通道 | append-only 文件 + 通道 + 可见性 + 限流 | 单一公开板，投影内 300 条裁剪 | **裁剪是真缺陷** |
-| 4 | 唤醒语义 | 门铃 + wake_mode + 前缀/通道寻址 + nudge 补偿 | @mention → sendMessage，一次投递 | B 缺前缀与重试 |
-| 5 | 阻塞原语 | `swarm_wait` 真 park + wait_check + park_guard | 无；turn 结束即 idle | **最大语义落差** |
-| 6 | 工作区隔离 | inherit / share / branch（+ fork 工作区） | inherit / share / branch（同名同义） | B 忠实移植，基本对齐 |
-| 7 | 模型热切换/fork | 带 quota、双阶段、可从已停成员 fork | 无 quota、单阶段、fork 需目标在内存 | B 欠一层调度语义 |
-| 8 | UI 面板 | 5 tab / 增量轮询 / 图 + GIF / 沙箱 narrator（~5.2k 行） | 单 tab / 全量 1500ms 轮询（~0.7k 行） | 功能差一个量级 |
-| 9 | 旁白/监控 | narrator + monitor 两个"LLM 角色" + plan.json | 无；用注入 + 自动镜像替代 | B 用 5% 成本拿 80% 效果 |
-| 10 | 生命周期/回收 | 组寻址 kill、跨机 kill、fork 链清理、配额坐等 | 同步 kill + workspace 清理，无 orphan/限流 | B 缺运维层 |
+| 1 | 插件形态 | 内置 Go 子系统 + node UI sidecar | 外部 TS 插件（host/client + `SwarmStore` 独立存储域） | 形态决定天花板；B 换可移植性 |
+| 2 | 工具面 | 4 工具（读/写/等/管）分离 | **已对齐 4 工具**（`swarm`/`swarm_post`/`swarm_read`/`swarm_wait`）+ 角色分流 prompt | 基本对齐（缺 channel/join） |
+| 3 | 消息板/通道 | append-only 文件 + 通道 + 可见性 + 限流 | **已改 `SwarmStore` append-only 全量保留** + 读时分页 + 每成员限流；单公开板无通道 | 核心缺陷已修；通道按 §5 刻意不做 |
+| 4 | 唤醒语义 | 门铃 + wake_mode + 前缀/通道寻址 + nudge 补偿 | **已对齐 `@prefix` 组寻址 + `wakeMode`/`lastNudgedSeq` + 轻量 Park Guard 补偿** | 核心语义已对齐 |
+| 5 | 阻塞原语 | `swarm_wait` 真 park + wait_check + park_guard | **已实现 `swarm_wait`（Promise 阻塞 + `wait_check` 防丢唤醒）+ 轻量 Park Guard + `lastReadSeq`** | 已补齐（DSH 中占用当前 turn） |
+| 6 | 工作区隔离 | inherit / share / branch（+ fork 工作区） | inherit / share / branch + **`cleanedWorkspace` 真实校验 + `/swarm cleanup` 孤儿清理** | 已对齐（`share` 固定从 `HEAD` 起） |
+| 7 | 模型热切换/fork | 带 quota、双阶段、可从已停成员 fork | 无 quota、单阶段；**已支持对已 `killed`/`stopped` 成员冷 fork（板历史交接）** | 除平台配额能力外基本对齐 |
+| 8 | UI 面板 | 5 tab / 增量轮询 / 图 + GIF / 沙箱 narrator（~5.2k 行） | 单 tab / **etag+delta 增量轮询 + 分页 + `#seq` 跳转高亮 + `New` 未读分隔线 + 搜索过滤** | 高价值交互已补齐；图/GIF/narrator 不追 |
+| 9 | 旁白/监控 | narrator + monitor 两个"LLM 角色" + plan.json | 角色分流 prompt + 自动镜像 + **`computeStallWarning` 轻量停滞检测 + `[done]` 协议** | 用零额外 LLM 成本拿 80% 运维价值 |
+| 10 | 生命周期/回收 | 组寻址 kill、跨机 kill、fork 链清理、配额坐等 | **已对齐组寻址 `kill` + 名字不可复用 + 孤儿清理 + 限流**；无跨机/配额 | 单机运维层基本齐全 |
 
 ---
 
@@ -377,42 +379,16 @@ A 用"两个额外 LLM 成员"换取"用户视角的叙事 + 停滞检测"；B �
 
 ---
 
-## 4. B 侧值得补的 3~5 个高价值改进（按投入产出排序）
+## 4. B 侧高价值改进落盘进度（全部已落地 ✅）
 
-> 每条的"落点"都指到文件/函数；标注了量级（行）与对应 A 侧能力。
+> 初稿提出的 Top 5 + 备选项 + Prompt/运维补齐均已在 2026-12-07 前完成实现：
 
-### ① `swarm_wait` + 读游标（最高 ROI，~150 行）
-**缺口**：B 没有阻塞原语与未读概念（维度 5），导致"等下一个相关消息"只能靠碰运气被 @。
-**落点**：
-- `src/shared/types.ts`：`SwarmMemberRecord` 增 `lastReadSeq`、`lastNudgedSeq`；`SwarmHttpActionRequest` 无需改（工具层调用）。
-- `src/host/projection.ts`：新增事件 `swarm/member-read`，`applySwarmEvent` 内更新游标（幂等：取 max）。
-- `src/host/service.ts`：新增 `waitForBoard(caller, { since, mentionsOnly, signal })` —— 一个 `Promise` 注册表（`Map<sessionId, Waiter[]>`）；`postToBoard` 在追加板贴后，按 `extractMentions`/`@all`/`since < seq` 条件 resolve 匹配的 waiter；`signal` abort 时清理。
-- `src/host/tools.ts`：注册 `swarm_wait{since, mentions_only}`，`execute` 里 `await` 上述 Promise（描述里写明"占用当前 turn，直到被点名或 `@all`"）。
-**对应 A**：`swarm_wait` + `wait_check_hook` + `board_head`。**收益**：消掉"每 turn 注入最近 8 条"的补丁，worker 能按 `#seq` 精确续跑；协调者不再需要盲等。
-
-### ② 前缀/组寻址 + kill 组寻址（~30 行，纯正确性）
-**缺口**：`add{n:3}` 会生成 `parser-1..3`，但 `extractMentions` 只认确切名字（`shared/names.ts:94`），`@parser` 叫不醒任何副本；`kill` 也必须逐个点名。
-**落点**：`src/shared/names.ts` 的 `extractMentions`/`resolveDispatchTargets` 增加 `<prefix>-<digits>` 回退（对齐 `channels.mjs:29-44` 的 `named()`）；`src/host/service.ts:killWorker` 支持组名展开（复用 `expandRosterNames` 的反向匹配）。
-**对应 A**：`board/mentions.go` 的 `named()` 前缀规则 + `killTargetNames`。
-
-### ③ 未读补偿 / park guard 轻量版（~60 行）
-**缺口**：worker 读完 @ 却没回应就结束 turn，B 静默（维度 4/5）。
-**落点**：`src/host/service.ts:handleSubagentEnd`（907）在自动镜像之后、结束前，检查该成员 `lastReadSeq < head` 且存在命中它的 mention；若是，则补发一次 `sendMessage`（内容：`[Swarm Board] #N 仍在等你回应`），并把 `lastNudgedSeq` 记入投影防重复（依赖 ① 的游标）。
-**对应 A**：`boardLagNudge`、`NewParkGuardStopHook`、`last_park_blocked_seq`。
-
-### ④ 板历史不再在投影里裁剪（~10 行，纯修复）
-**缺口**：`projection.ts:152-154` 把状态里的 `posts` 裁到 300，早期 `#seq` 永久不可回读（维度 3）。
-**落点**：`src/host/projection.ts` 的 `SWARM_EVENT_POST` 分支保留全量；把裁剪移到 `createSwarmProjectionDefinition().wire.view` 与 `service.getView`（输出层 `slice(-maxBoardPosts)`），并给 `swarm` 工具加 `since` 参数以便按需取更早的段落。
-**对应 A**：`board.jsonl` append-only + `/api/swarm/messages?before=` 分页。**收益**：修掉"板子会失忆"这个破坏协议的 bug，成本最小。
-
-### ⑤ UI：未读分隔线 + `#seq` 引用跳转 + 增量轮询（~200 行）
-**缺口**：B 每 1.5s 全量拉取并全量渲染（`SwarmBoardTab.tsx:65-67`、397-413），无未读、无引用跳转。
-**落点**：
-- `src/host/routes.ts`：`GET /api/swarm.state` 增加 `head`/`etag`，接受 `since`/`known`，变化时才回 `posts` 增量；
-- `src/client/SwarmBoardTab.tsx`：按 `lastReadSeq` 插 `New` 分隔线；把 `#<seq>` 渲染为可点击 pill（`scrollIntoView` + 短暂高亮）；`visiblePosts` 按窗口挂载（如 200 条）+ "Show earlier"。
-**对应 A**：`swarm-unread-divider`、`#seq` pill、`tail=N`/delta 协议。
-
-> 备选（第 6 条，不计入 Top 5）：`postToBoard` 加 per-member 限流（令牌桶，~20 行），对应 A 的 `board/ratelimit.go`；以及 `killWorker` 的 `cleanedWorkspace` 改为真实校验结果（~5 行）。
+- ✅ **① `swarm_wait` + `swarm_read` + 读游标**：`src/host/service.ts`（`waitForBoard`、`readBoard`、`lastReadSeq`、`waitSince`、`wakeMode`）+ `src/host/tools.ts`。
+- ✅ **② 前缀/组寻址 + `kill` 组寻址**：`src/shared/names.ts`（`resolveGroupTargets`、`resolveDispatchTargets`）+ `src/host/service.ts`（`killWorker`）。
+- ✅ **③ 轻量 Park Guard + stall 检测 + 限流**：`src/host/service.ts`（`handleSubagentEnd` + `lastNudgedSeq`、`computeStallWarning`、`checkRateLimit`）。
+- ✅ **④ 板历史 append-only 持久化**：从 `projection.ts` 迁移至插件独立存储域 `src/host/store.ts`（`SwarmStore`），全量保留不裁剪，视图层按 `tail` / `beforeSeq` / `fromSeq` 分页。
+- ✅ **⑤ UI 增量轮询 + `#seq` 引用跳转高亮 + `New` 未读分隔线**：`src/host/routes.ts`（`etag`/`delta`/`tail`/`/api/swarm.messages`）+ `src/client/useSwarmState.ts`（`loadToSeq`）+ `src/client/BoardFeed.tsx` + `src/client/SwarmBoardTab.tsx`。
+- ✅ **⑥ 运维与 Prompt 对齐**：`killed` 名字不可复用、`cleanedWorkspace` 真实校验、`/swarm cleanup` 孤儿 worktree 清理（`src/host/workspace.ts:cleanupOrphanWorkspaces`）、已 `killed`/`stopped` 成员冷 `fork`（板历史交接）、以及 `tools.ts`/`command.ts`/`service.ts` 角色分流与 `[done]` 协议对齐。
 
 ---
 

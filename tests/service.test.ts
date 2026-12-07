@@ -588,4 +588,66 @@ describe('SwarmService end-to-end integration', () => {
     expect(pageBody.data.posts.map((p: any) => p.seq)).toEqual([1, 2])
     expect(pageBody.data.offset).toBe(0)
   })
+
+  it('splits coordinator vs worker prompt playbooks and enforces Antigravity swarm guardrails', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { enableWorkspaces: false })
+
+    const swarmTool = host.tools.get('swarm')!
+    expect(swarmTool.description).toContain('NEVER start or inspect a swarm on your own')
+
+    const inactivePrompt = host.getPrompt(host.root)
+    expect(inactivePrompt).toContain('Never start or inspect a swarm on your own')
+
+    const signal = new AbortController().signal
+    await swarmTool.execute(
+      { action: 'add', name: 'parser', brief: 'Own src/parser.ts and report [done] when tests pass.' },
+      { agent: host.root, signal },
+    )
+    const parser = [...host.agents.values()].find(a => a.id.includes('parser'))!
+
+    const coordPrompt = host.getPrompt(host.root)
+    expect(coordPrompt).toContain('### Coordinator Playbook')
+    expect(coordPrompt).not.toContain('### Worker Playbook')
+    expect(coordPrompt).toContain('Do not do the technical work')
+    expect(coordPrompt).toContain('[done] <summary>')
+
+    const workerPrompt = host.getPrompt(parser)
+    expect(workerPrompt).toContain('### Worker Playbook')
+    expect(workerPrompt).not.toContain('### Coordinator Playbook')
+    expect(workerPrompt).toContain('Stay in your lane')
+    expect(workerPrompt).toContain('@coordinator [done] <summary>')
+  })
+
+  it('supports forking a killed/stopped worker via board-history handover when unloaded from memory', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { enableWorkspaces: false })
+
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const signal = new AbortController().signal
+
+    await swarmTool.execute(
+      { action: 'add', name: 'scout', brief: 'Investigate auth token expiry.' },
+      { agent: host.root, signal },
+    )
+    const scout = [...host.agents.values()].find(a => a.id.includes('scout'))!
+    await postTool.execute({ message: '@coordinator Found root cause in token.ts:42.' }, { agent: scout, signal })
+
+    // Kill scout and remove it from live memory (simulating unloaded/disposed subagent)
+    await swarmTool.execute({ action: 'kill', name: 'scout' }, { agent: host.root, signal })
+    host.agents.delete(scout.id)
+
+    // Forking the killed/unloaded scout should succeed via handover context
+    const res = await swarmTool.execute(
+      { action: 'add', name: 'scout-2', brief: 'Continue fixing token.ts:42.', fork: 'scout' },
+      { agent: host.root, signal },
+    ) as string
+    expect(res).toContain('@scout-2')
+
+    const statusJson = JSON.parse(await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string)
+    const scout2 = statusJson.members.find((m: any) => m.name === 'scout-2')
+    expect(scout2).toBeDefined()
+    expect(scout2.state).toBe('waiting')
+  })
 })

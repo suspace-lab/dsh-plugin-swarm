@@ -16,7 +16,7 @@ Antigravity 风格的多智能体 **Swarm** 编排插件，专为 **DeepSeek Har
   - `branch`：独立 `git clone --local`。
 - **桌面端原生可视化面板（Swarm Board）**：
   - 会话主视图 **Swarm** 标签页与右侧边栏 **Swarm Board** 标签页（快捷键 `⌘⇧M`）：基于 `etag`/delta/tail 增量轮询与历史分页（`/api/swarm.state` + `/api/swarm.messages`）、实时名册状态灯与未读计数、停滞告警、未读 `New` 分隔线、可点击跳转并高亮的 `#seq` 引用、一键热切换模型、一键 Stop/Kill、+ Worker 表单与带 `@mention` 快捷标签的共享消息板输入框；
-  - 对话框直接支持 `/swarm [status | title <名称> | <目标任务>]` 斜杠命令。
+  - 对话框直接支持 `/swarm [status | title <名称> | cleanup | <目标任务>]` 斜杠命令。
 
 ### 数据与持久化
 
@@ -39,11 +39,11 @@ Swarm 的看板与名册状态保存在 Host 的 **`ctx.storageDomain`**（域 `
 3. 粘贴以下任一地址并点击安装（推荐第一个，直接拉取预构建 `.tgz`，无需克隆仓库或审批 build 脚本）：
    - **GitHub Release 预构建包（推荐）**：
      ```text
-     https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.2.0/dsh-plugin-swarm-0.2.0.tgz
+     https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.2.1/dsh-plugin-swarm-0.2.1.tgz
      ```
    - **GitHub 仓库标签**：
      ```text
-     github:suspace-lab/dsh-plugin-swarm#v0.2.0
+     github:suspace-lab/dsh-plugin-swarm#v0.2.1
      ```
    - **本机绝对路径**（克隆仓库到本地后）：
      ```text
@@ -54,7 +54,7 @@ Swarm 的看板与名册状态保存在 Host 的 **`ctx.storageDomain`**（域 `
 ### 方式 B：命令行安装（仅限 `web` 或自定义 profile）
 
 ```bash
-dsh plugin --profile web add https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.2.0/dsh-plugin-swarm-0.2.0.tgz
+dsh plugin --profile web add https://github.com/suspace-lab/dsh-plugin-swarm/releases/download/v0.2.1/dsh-plugin-swarm-0.2.1.tgz
 ```
 
 > 卸载：桌面端在 **Plugins** 页面直接卸载；CLI profile 使用 `dsh plugin --profile web remove dsh-plugin-swarm`。

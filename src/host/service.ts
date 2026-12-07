@@ -40,7 +40,12 @@ import type {
 } from '../shared/types.ts'
 import { patchMember, upsertMember, withPost } from './state.ts'
 import { SwarmStore } from './store.ts'
-import { cleanupWorkerWorkspace, provisionWorkerWorkspace } from './workspace.ts'
+import {
+  cleanupOrphanWorkspaces,
+  cleanupWorkerWorkspace,
+  provisionWorkerWorkspace,
+  type OrphanWorkspaceCleanupResult,
+} from './workspace.ts'
 
 export interface SwarmAddParams {
   readonly name: string
@@ -571,24 +576,40 @@ export class SwarmService {
       ? await this.resolveModelSpec(caller, params.model)
       : this.modelRefOf(caller)
 
-    // Resolve spawn parent & backend provider (supports `fork` from coordinator or another live member).
+    // Resolve spawn parent & backend provider (supports `fork` from coordinator or any member,
+    // including killed/stopped members via board-history handover when no longer loaded in memory).
     let spawnParent: DshAgent = caller
     let backend = params.provider ?? this.defaultSpawnProvider
     let forkedFrom: string | undefined
+    let coldForkContext: {
+      readonly sourceName: string
+      readonly sourceState: 'killed' | 'stopped'
+      readonly sourceBrief?: string
+      readonly sourcePosts: readonly SwarmBoardPost[]
+    } | undefined
 
     if (params.fork) {
       const forkTargetName = params.fork.trim()
-      const forkMember = state.members.find(m => m.name === forkTargetName && !m.killed)
+      const forkMember = state.members.find(m => m.name === forkTargetName)
       if (!forkMember) {
-        throw new Error(`Cannot fork from "${forkTargetName}": no active member with that name exists.`)
+        throw new Error(`Cannot fork from "${forkTargetName}": no swarm member with that name exists.`)
       }
       const forkAgent = this.ctx.agents.get(forkMember.sessionId)
-      if (!forkAgent) {
-        throw new Error(`Cannot fork from "${forkTargetName}": that member is currently stopped (not loaded in memory).`)
-      }
-      spawnParent = forkAgent
-      backend = params.provider ?? this.defaultForkProvider
       forkedFrom = forkTargetName
+      if (forkAgent) {
+        spawnParent = forkAgent
+        backend = params.provider ?? this.defaultForkProvider
+      } else {
+        const sourcePosts = state.posts
+          .filter(p => p.author === forkTargetName || p.mentions.includes(forkTargetName))
+          .slice(-15)
+        coldForkContext = {
+          sourceName: forkTargetName,
+          sourceState: forkMember.killed ? 'killed' : 'stopped',
+          ...(forkMember.brief ? { sourceBrief: forkMember.brief } : {}),
+          sourcePosts,
+        }
+      }
     }
 
     const baseCwd = this.cwdOf(caller)
@@ -630,6 +651,7 @@ export class SwarmService {
         assignment: assignmentText,
         boardSeq: post.seq,
         recentPosts: this.stateOf(root.session).posts.slice(-12),
+        ...(coldForkContext ? { coldForkContext } : {}),
       })
 
       let activation: DshSubagentActivation
@@ -1016,6 +1038,22 @@ export class SwarmService {
     }
   }
 
+  /** Sweep orphaned worktrees/clones for this session that no longer belong to any live worker. */
+  async cleanupOrphanWorkspaces(root: DshAgent): Promise<OrphanWorkspaceCleanupResult> {
+    const state = this.stateOf(root.session)
+    const activePaths = new Set(
+      state.members
+        .filter(m => !m.killed && m.workspaceMode !== 'inherit')
+        .map(m => m.workspacePath),
+    )
+    return cleanupOrphanWorkspaces({
+      sessionId: root.id,
+      baseCwd: this.cwdOf(root),
+      activeWorkspacePaths: activePaths,
+      ...(this.workspaceRootDir ? { workspaceRootDir: this.workspaceRootDir } : {}),
+    })
+  }
+
   /** Softly interrupt a working member's current turn without killing it. */
   async interruptWorker(root: DshAgent, name: string): Promise<SwarmView> {
     const state = this.stateOf(root.session)
@@ -1040,7 +1078,7 @@ export class SwarmService {
       if (agent.id !== root.id) return ''
       return [
         'Swarm orchestration (`swarm`, `swarm_post`, `swarm_read`, `swarm_wait`) is installed.',
-        'Only start or use a swarm when the user explicitly invokes `/swarm` or asks you to spin up a multi-agent swarm.',
+        'ONLY call `swarm` when the user explicitly invokes `/swarm` or asks you to spin up a multi-agent swarm. Never start or inspect a swarm on your own.',
       ].join('\n')
     }
 
@@ -1064,9 +1102,27 @@ export class SwarmService {
 
     const recentBoard = state.posts.slice(-8).map(p => `[#${p.seq}] @${p.author}: ${p.content.slice(0, 280)}`)
 
+    const isCoordinator = selfName === COORDINATOR_NAME
+    const rolePlaybook = isCoordinator
+      ? [
+          '### Coordinator Playbook',
+          '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Keep your own turns short so you stay free to respond to the user (quick read-only lookups to answer the user are fine).',
+          '- **Shape the swarm**: split into non-colliding pieces (never two authors in the same file), stay lean, name workers for their job (`parser`, `verifier`, `docs` — never `agent-1`), and aim for ~1 verifier (`workspace: "inherit"`, reports bugs to the author without editing) per 2–4 authors (`workspace: "share"`).',
+          '- **Briefs are public and complete**: a fresh worker has not seen this conversation unless `fork` is used. State what it owns, what it must not touch, and what done looks like; instruct workers to begin their final completion post with `[done]` after the `@mention` (e.g. `@coordinator [done] <summary>`).',
+          '- **Workspaces & landing**: `workspace: "share"` creates a git worktree starting from `HEAD` (uncommitted changes in the parent working tree are not copied); `"branch"` creates an isolated clone. Have authors commit their changes and always land/merge before `kill` (push to a remote only if the user asks).',
+          '- **Model & lifecycle discipline**: leave `model` unset on `add` to use your own model unless the user asks for another. Use `swarm({ action: "model", name, model, reason })` to switch a waiting worker rather than `kill` + `add`; never use `kill` as a pause (`waiting` costs nothing). Killing a worker does NOT kill helpers it added; live worker cap is ' + state.maxLiveWorkers + ' and killed names cannot be reused.',
+          '- **Loop & wrap-up**: check `swarm({ action: "status" })`, hand work to `waiting` workers by `@name`, block with `swarm_wait({ since })`, then `swarm_read({ since })` and judge. If every worker is `waiting` and the goal is not done, the swarm is waiting on you. Before reporting the finished job to the user, post one line `[done] <summary>` (with no `@`) on the board.',
+        ]
+      : [
+          '### Worker Playbook',
+          '- **Stay in your lane**: own only what your brief assigned and do not touch files owned by other workers. If you are a verifier, report findings directly to the author by `@name` instead of editing their files.',
+          '- **Peer-to-peer handoffs & `[done]`**: `@<name>` is a wakeup doorbell, never a CC. On peer handoffs (`author <-> verifier`), `@mention` only the peer(s) who act next; tag `@' + (selfRecord?.spawnedBy ?? COORDINATOR_NAME) + '` when your final deliverable is ready, on a blocker/decision, or when no next peer exists. Begin your final completion post with `[done]` after the `@mention` (e.g. `@' + (selfRecord?.spawnedBy ?? COORDINATOR_NAME) + ' [done] <summary>`).',
+          '- **Workspace & helpers**: if you are in a `share`/`branch` workspace, commit your changes there before reporting done (push to a remote only if asked). You may spawn helpers with `swarm({ action: "add", ... })` and manage (`model`/`kill`) only helpers you added; leave other members to `@coordinator`.',
+        ]
+
     const lines = [
       `## Active Swarm: "${state.title}"`,
-      `Your roster name is \`@${selfName}\` (role: ${selfName === COORDINATOR_NAME ? 'coordinator' : 'worker'}).`,
+      `Your roster name is \`@${selfName}\` (role: ${isCoordinator ? 'coordinator' : 'worker'}).`,
       `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
       ...(selfRecord?.spawnedBy ? [`You were spawned by \`@${selfRecord.spawnedBy}\`. Report back to \`@${selfRecord.spawnedBy}\` on the board when done.`] : []),
       ...(selfRecord?.workspaceMode && selfRecord.workspaceMode !== 'inherit'
@@ -1076,15 +1132,15 @@ export class SwarmService {
       '### Swarm Roster',
       ...rosterLines,
       '',
+      ...rolePlaybook,
+      '',
       '### Shared Message Board Rules',
       '- Use `swarm_post` to post progress, questions, or results to the public shared board.',
-      '- `@<name>` is a wakeup doorbell (not a CC). Supports exact names, shard group prefixes (`@coder` wakes `coder-1..k`), and `@all`.',
-      '- Use `swarm_read({ since, limit, seqs })` to read full board history from any `#seq` without losing old posts; reference earlier posts by `#seq` rather than repeating them.',
-      '- Use `swarm_wait({ since, mentions_only })` to block for the next relevant post instead of polling `swarm({ action: "status" })` in a loop (pass the highest `#seq` you have actually read).',
-      '- Use `swarm` with `action: "status" | "models" | "add" | "model" | "kill" | "title"` to manage workers (`kill` also accepts a group prefix like `coder`).',
-      '- Note: `workspace: "share"` creates a git worktree starting from `HEAD` (uncommitted changes in the parent working tree are not copied).',
-      '- Workers may add helpers (`action: "add"`) and manage only helpers they added; `coordinator` manages everyone.',
-      '- Live worker cap is ' + state.maxLiveWorkers + ' (waiting/stopped workers still count until killed). Killed names cannot be reused; always land/merge work before `kill`.',
+      '- `@<name>` is a wakeup doorbell (never a CC). Supports exact names, shard group prefixes (`@coder` wakes `coder-1..k`), and `@all` (only for genuine swarm-wide rules/decisions, not routine status).',
+      '- Refer to earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or summarize another member\'s report into a new post.',
+      '- Use `swarm_read({ since, limit, seqs })` to read full append-only board history from any `#seq` (`since: 0` reads from the beginning).',
+      '- Use `swarm_wait({ since, mentions_only })` to block for the next relevant post instead of polling `swarm({ action: "status" })` in a loop (pass the highest `#seq` you have actually seen, not the board head).',
+      '- Use `swarm` with `action: "status" | "models" | "add" | "model" | "kill" | "title"` for lifecycle management (`kill` also accepts a group prefix like `coder`).',
     ]
 
     if (recentBoard.length > 0) {
@@ -1433,6 +1489,12 @@ export class SwarmService {
     readonly assignment: string
     readonly boardSeq: number
     readonly recentPosts: readonly SwarmBoardPost[]
+    readonly coldForkContext?: {
+      readonly sourceName: string
+      readonly sourceState: 'killed' | 'stopped'
+      readonly sourceBrief?: string
+      readonly sourcePosts: readonly SwarmBoardPost[]
+    }
   }): string {
     const lines = [
       `You are worker \`@${info.workerName}\` in Swarm "${info.title}".`,
@@ -1444,10 +1506,30 @@ export class SwarmService {
       '',
       '### Collaboration Protocol',
       `- Post updates, questions, and final deliverables to the shared board using \`swarm_post\`.`,
-      `- Always \`@${info.spawnedBy}\` (or other relevant members) when you need someone to review, merge, or act next.`,
-      `- Use \`swarm_read({ since })\` to read earlier or missed board messages by \`#seq\`, and \`swarm_wait({ since })\` to wait for the next mention instead of polling.`,
-      `- You can inspect teammates with \`swarm({ action: "status" })\` or spawn helpers with \`swarm({ action: "add", ... })\`.`,
+      `- \`@<name>\` is a wakeup doorbell, never a CC: on peer-to-peer handoffs, \`@mention\` only the peer(s) who act next; tag \`@${info.spawnedBy}\` when your final deliverable is ready, on a blocker/decision, or when no next peer exists.`,
+      `- Start your final completion post with \`[done]\` right after the \`@mention\` (e.g. \`@${info.spawnedBy} [done] <summary>\`) so the board distinguishes finished tasks from interim updates.`,
+      `- Reference earlier board posts by \`#seq\` (e.g. \`#${info.boardSeq}\`) rather than repeating them; use \`swarm_read({ since })\` to read missed posts and \`swarm_wait({ since })\` to wait for the next mention instead of polling.`,
+      ...(info.workspaceMode !== 'inherit'
+        ? [`- Commit your changes in this isolated workspace (\`${info.workspacePath}\`) before reporting done; push to a remote only if explicitly asked.`]
+        : []),
+      `- You can inspect teammates with \`swarm({ action: "status" })\` or spawn helpers for sub-tasks with \`swarm({ action: "add", ... })\` (you may manage only helpers you added).`,
     ]
+    if (info.coldForkContext) {
+      const cf = info.coldForkContext
+      lines.push(
+        '',
+        `### Handover Context (Forked from \`@${cf.sourceName}\`, currently ${cf.sourceState})`,
+        `\`@${cf.sourceName}\` is no longer loaded in memory, so its prior work is handed over from the shared board record below (use \`swarm_read({ since: 0 })\` if you need earlier posts).`,
+      )
+      if (cf.sourceBrief) {
+        lines.push(`Previous brief: ${cf.sourceBrief.slice(0, 600)}`)
+      }
+      if (cf.sourcePosts.length > 0) {
+        lines.push(
+          ...cf.sourcePosts.map(p => `[#${p.seq}] @${p.author}: ${p.content.slice(0, 320)}`),
+        )
+      }
+    }
     if (info.recentPosts.length > 1) {
       lines.push(
         '',

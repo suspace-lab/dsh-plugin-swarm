@@ -57,15 +57,16 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     name: 'swarm',
     description:
       'Manage the multi-agent Swarm on the shared message board. '
+      + 'ONLY call this tool when the user explicitly invoked `/swarm`, explicitly asked for a multi-agent swarm, or this session already has an active swarm. NEVER start or inspect a swarm on your own. '
       + 'Actions: '
-      + '`add` spawns one or more workers (single `name`, homogeneous `n`, or sharded `tasks[]`) and posts `brief` publicly as an @mention; '
-      + 'pass `workspace: "share"` for an isolated git worktree starting from `HEAD` (uncommitted working-tree edits are not copied), `"branch"` for an isolated clone, or omit (`"inherit"`) for read-only work; '
+      + '`add` spawns one or more workers (single `name`, homogeneous `n`, or sharded `tasks[]`) and posts `brief` publicly as an @mention; a worker starts fresh and sees nothing of this conversation unless `fork` is set, so `brief` must state what it owns, must not touch, and what done looks like; '
+      + 'pass `workspace: "share"` for authors editing/building in parallel (isolated git worktree starting from `HEAD`; uncommitted working-tree edits are not copied), `"branch"` for an isolated clone, or omit (`"inherit"`) for readers and verifiers; '
       + 'pass `fork: "<member>"` (or `"coordinator"`) to inherit that member\'s conversation history; '
-      + 'pass `model` to pin a specific provider/model (defaults to your current model); '
+      + 'leave `model` unset to run on your own model unless the user asks for another; '
       + '`status` lists every member, its model, workspace, cursors (`lastReadSeq`, `unread`), live state (`working`, `waiting`, `stopped`, `killed`), and any stall warning (optionally pass `since` to inspect board posts after `#since`); '
       + '`models` lists available LLM routes (`all: true` for full catalog); '
-      + '`model` hot-switches a waiting worker (or yourself) to another model while preserving conversation history; '
-      + '`kill` permanently destroys a worker (or shard group prefix such as `coder` -> `coder-1..k`) and deletes its `share`/`branch` workspace (land/merge work first! Killed names cannot be reused); '
+      + '`model` hot-switches a waiting worker (or yourself) to another model while preserving conversation history — use when a member hits quota/capacity/model issues or the user asks (state `reason`), never `kill` and `add` instead; '
+      + '`kill` permanently destroys a worker (or shard group prefix such as `coder` -> `coder-1..k`) and deletes its `share`/`branch` workspace (land/merge work first; push to remote only if the user asks; never use `kill` as a pause since `waiting` costs nothing; killing a worker does NOT kill helpers it added; killed names cannot be reused); '
       + '`title` names the swarm for the UI (coordinator only).',
     parameters: {
       type: 'object',
@@ -249,7 +250,8 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     name: 'swarm_post',
     description:
       'Post a public message to the Swarm shared message board. '
-      + 'Include `@<member>` (exact name like `@coordinator`, `@worker-1`, shard group prefix like `@coder` for `coder-1..k`, or `@all`) to wake sleeping/waiting members or steer active ones.',
+      + '`@<member>` is a wakeup doorbell, never a CC (every @mention wakes that agent and costs it a turn). '
+      + 'Include `@<member>` (exact name like `@coordinator`, `@worker-1`, shard group prefix like `@coder` for `coder-1..k`, or `@all` only for genuine swarm-wide rules/decisions, not routine status) to wake sleeping/waiting members or steer active ones.',
     parameters: {
       type: 'object',
       additionalProperties: false,

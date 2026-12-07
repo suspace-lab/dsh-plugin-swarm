@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { cleanupWorkerWorkspace, provisionWorkerWorkspace } from '../src/host/workspace.ts'
+import { cleanupOrphanWorkspaces, cleanupWorkerWorkspace, provisionWorkerWorkspace } from '../src/host/workspace.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -84,5 +84,43 @@ describe('workspace isolation manager', () => {
     })
     expect(cleanedBranch).toBe(true)
     expect(existsSync(branched.workspacePath)).toBe(false)
+  })
+
+  it('sweeps orphaned workspaces while preserving active worker worktrees', async () => {
+    const repo = await initTempGitRepo()
+    const wsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-ws-'))
+    dirsToClean.push(repo, wsRoot)
+
+    const active = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-orphan-1',
+      workerName: 'keep',
+      workspaceRootDir: wsRoot,
+    })
+    const orphan = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-orphan-1',
+      workerName: 'stale',
+      workspaceRootDir: wsRoot,
+    })
+
+    expect(existsSync(active.workspacePath)).toBe(true)
+    expect(existsSync(orphan.workspacePath)).toBe(true)
+
+    const result = await cleanupOrphanWorkspaces({
+      sessionId: 'sess-orphan-1',
+      baseCwd: repo,
+      activeWorkspacePaths: new Set([active.workspacePath]),
+      workspaceRootDir: wsRoot,
+    })
+    expect(result.failed).toEqual([])
+    expect(result.removed).toHaveLength(1)
+    expect(existsSync(orphan.workspacePath)).toBe(false)
+    expect(existsSync(active.workspacePath)).toBe(true)
+
+    // Clean up remaining active worktree
+    await cleanupWorkerWorkspace({ mode: 'share', workspacePath: active.workspacePath, baseCwd: repo })
   })
 })
