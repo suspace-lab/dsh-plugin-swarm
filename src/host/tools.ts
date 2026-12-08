@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod'
+import { isDonePost } from '../shared/names.ts'
 import type {
   DshAgent,
   DshHostContext,
@@ -295,7 +296,10 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           const title = args.title?.trim()
           if (!title) throw new SwarmToolArgsError(['title: required for action="title"'])
           const view = await swarm.setTitle(caller, title)
-          return `Swarm title set to "${view.title}".`
+          const nudge = view.liveWorkers === 0
+            ? ' No workers are live yet — spawn worker(s) with `swarm({ action: "add", ... })` in this turn before ending your turn.'
+            : ''
+          return `Swarm title set to "${view.title}".${nudge}`
         }
 
         case 'add': {
@@ -388,6 +392,12 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
             parts.push(`Skipped: ${skipped.map(s => `@${s.name} (${s.reason})`).join('; ')}.`)
           }
           parts.push(`Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`)
+          const workingWorkers = view.members.filter(m => m.role === 'worker' && m.state === 'working')
+          const lastNonSystem = [...view.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
+          const alreadyDone = Boolean(lastNonSystem && lastNonSystem.author === 'coordinator' && /^\s*\[done\]/i.test(lastNonSystem.content))
+          if (caller.id === swarm.rootOf(caller).id && workingWorkers.length === 0 && !alreadyDone) {
+            parts.push('No workers are currently working — spawn the next wave, wake an idle worker via `swarm_post`, or post `[done] <summary>` before ending your turn.')
+          }
           return parts.join(' ')
         }
       }
@@ -399,7 +409,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     description: [
       'Post a public message to the Swarm shared message board. ONLY use when a Swarm is already active.',
       '`@<name>` is a wakeup doorbell, never a CC. Tag only who must act next (`@coordinator`, `@worker`, shard prefix, or `@all` strictly for swarm-wide decisions).',
-      'Start completion posts with `[done]` immediately after `@mention` (e.g. `@coordinator [done] <summary>`).',
+      'Workers: do NOT use `swarm_post` for "starting / reading files" status chatter — only post when you have a `[done]` deliverable, a peer handoff (`@peer`), or a real blocker (`@coordinator`). Start completion posts with `[done]` immediately after `@mention` (e.g. `@coordinator [done] <summary>`).',
     ].join(' '),
     timeoutMs: 60_000,
     parameters: {
@@ -427,7 +437,10 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
       const routed = dispatched.length > 0
         ? `Woke/notified: ${dispatched.map(n => `@${n}`).join(', ')}.`
         : 'Posted publicly (no @mentions routed).'
-      return `Board #${post.seq} posted by @${post.author}. ${routed}`
+      const workerContinueHint = post.authorRole === 'worker' && dispatched.length === 0 && !isDonePost(message)
+        ? ' NOTE: This is NOT a `[done]` report or `@mention` handoff — do NOT end your turn now; keep using your tools to finish your assigned work, then post `@<owner> [done] <summary>`.'
+        : ''
+      return `Board #${post.seq} posted by @${post.author}. ${routed}${workerContinueHint}`
     },
   }
 
@@ -537,10 +550,17 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         signal: exec.signal,
       })
       const cappedPosts = result.posts.slice(-MAX_WAIT_RETURN_POSTS)
+      let workingWorkers: string[] | undefined
+      if (result.timedOut) {
+        const view = await swarm.getView(swarm.rootOf(caller))
+        workingWorkers = view.members
+          .filter(m => m.role === 'worker' && m.state === 'working')
+          .map(m => m.name)
+      }
       return JSON.stringify({
         woken: result.woken,
         immediate: result.immediate,
-        ...(result.timedOut ? { timedOut: true } : {}),
+        ...(result.timedOut ? { timedOut: true, workingWorkers } : {}),
         head: result.head,
         since: result.since,
         ...(result.posts.length > cappedPosts.length ? { omittedOlder: result.posts.length - cappedPosts.length } : {}),

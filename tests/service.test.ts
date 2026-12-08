@@ -457,9 +457,11 @@ describe('SwarmService end-to-end integration', () => {
     expect(switched).toContain('deepseek/deepseek-reasoner')
   })
 
-  it('auto-mirrors final assistant output onto the board on subagent/end', async () => {
+  it('nudges premature plain-text worker stops and auto-mirrors actionable or fallback output on subagent/end', async () => {
     const host = createMockHost()
     await apply(host.ctx)
+    const service = host.getService()!
+    service.maxWorkerNudges = 1
     const swarmTool = host.tools.get('swarm')!
     const signal = new AbortController().signal
 
@@ -469,6 +471,7 @@ describe('SwarmService end-to-end integration', () => {
     )
     const researcher = [...host.agents.values()].find(a => a.id.includes('researcher'))!
 
+    // 1. Premature plain-text stop without `[done]` or `@mention` nudges worker instead of polluting board
     host.emit('subagent/end', {
       runId: 'run-1',
       provider: 'spawn',
@@ -476,10 +479,22 @@ describe('SwarmService end-to-end integration', () => {
       id: researcher.id,
       local: true,
       stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'I will read the files now.' }],
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const guardNudges = host.sentMessages.filter(m => m.targetId === researcher.id && m.text.includes('[Swarm Worker Guard]'))
+    expect(guardNudges).toHaveLength(1)
+
+    // 2. Once nudge budget is exhausted, plain-text output falls back to auto-mirroring onto the board
+    host.emit('subagent/end', {
+      runId: 'run-2',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: researcher.id,
+      local: true,
+      stopReason: 'completed',
       lastAssistantMessage: [{ type: 'text', text: 'Architecture summary complete.' }],
     })
-
-    // Allow microtask flush
     await new Promise(resolve => setTimeout(resolve, 10))
 
     const status = JSON.parse(
@@ -1157,5 +1172,104 @@ describe('SwarmService end-to-end integration', () => {
     expect(trimmedView.posts.length).toBeLessThanOrEqual(20)
     expect(trimmedView.head).toBeGreaterThan(25)
     expect(trimmedView.posts[trimmedView.posts.length - 1]!.seq).toBe(trimmedView.head)
+  })
+
+  it('catches workers stopping after status-only swarm_post and alerts coordinator if nudges are exhausted', async () => {
+    const host = createMockHost()
+    await apply(host.ctx)
+    const service = host.getService()!
+    service.maxWorkerNudges = 1
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const signal = new AbortController().signal
+
+    await swarmTool.execute(
+      { action: 'add', name: 'coder', brief: 'Implement feature X.' },
+      { agent: host.root, signal },
+    )
+    const coder = [...host.agents.values()].find(a => a.id.includes('coder'))!
+
+    // Worker posts a status-only chat message ("reading files now") with no `[done]` and no `@mention`
+    const postRes = await postTool.execute(
+      { message: '我现在去读文件…' },
+      { agent: coder, signal },
+    ) as string
+    expect(postRes).toContain('NOT a `[done]` report or `@mention` handoff')
+
+    // Worker ends turn immediately -> Worker Continuation Guard wakes it up
+    host.emit('subagent/end', {
+      runId: 'run-chat-1',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: coder.id,
+      local: true,
+      stopReason: 'completed',
+      lastAssistantMessage: [],
+    })
+    await new Promise(r => setTimeout(r, 15))
+    const nudges = host.sentMessages.filter(m => m.targetId === coder.id && m.text.includes('[Swarm Worker Guard]'))
+    expect(nudges).toHaveLength(1)
+
+    // Worker ignores the nudge, posts another status-only message, and ends turn again -> alerts @coordinator
+    host.emit('subagent/start', { id: coder.id })
+    await postTool.execute({ message: '还在看代码中…' }, { agent: coder, signal })
+    host.emit('subagent/end', {
+      runId: 'run-chat-2',
+      provider: 'spawn',
+      parentSessionId: host.root.id,
+      id: coder.id,
+      local: true,
+      stopReason: 'completed',
+      lastAssistantMessage: [],
+    })
+    await new Promise(r => setTimeout(r, 15))
+
+    const view = await service.getView(host.root)
+    const stallAlert = view.posts.find(p => p.kind === 'system' && p.content.includes('stopped repeatedly without posting'))
+    expect(stallAlert).toBeDefined()
+    expect(host.sentMessages.some(m => m.targetId === host.root.id && m.text.includes('stopped repeatedly'))).toBe(true)
+  })
+
+  it('nudges coordinator when it goes idle with 0 workers after /swarm kickoff and stops nudging after [done]', async () => {
+    const host = createMockHost()
+    await apply(host.ctx)
+    const service = host.getService()!
+    service.coordinatorGuardDelayMs = 10
+    service.maxCoordinatorNudges = 2
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const swarmCmd = host.commands.get('swarm')!
+    const signal = new AbortController().signal
+
+    // 1. User runs `/swarm <goal>`
+    await swarmCmd.handler({ agent: host.root, rawInput: 'Fix auth bug with workers', attachments: [] })
+    expect(host.steered).toHaveLength(1)
+
+    // Coordinator sets title without spawning workers -> tool returns 0-worker reminder
+    const titleRes = await swarmTool.execute(
+      { action: 'title', title: 'Auth Fix' },
+      { agent: host.root, signal },
+    ) as string
+    expect(titleRes).toContain('No workers are live yet')
+
+    // Live view surfaces stallWarning even when 0 workers have been spawned
+    const viewBefore = await service.getView(host.root)
+    expect(viewBefore.stallWarning).toContain('0 live workers')
+
+    // 2. Coordinator goes idle without spawning any worker -> Continuation Guard steers it
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+
+    expect(host.steered).toHaveLength(2)
+    const guardSteer = host.steered[1]!.message as { content: Array<{ text: string }> }
+    expect(guardSteer.content[0]!.text).toContain('[Swarm Continuation Guard]')
+    expect(guardSteer.content[0]!.text).toContain('0 live workers')
+
+    // 3. Once coordinator posts `[done]`, going idle does NOT trigger any further guard steer
+    await postTool.execute({ message: '[done] All auth fixes verified.' }, { agent: host.root, signal })
+    host.emit('agent/status', { id: host.root.id, status: 'idle' })
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(2)
   })
 })

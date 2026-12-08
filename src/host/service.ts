@@ -178,6 +178,56 @@ interface BoardWaiter {
   readonly cleanup: () => void
 }
 
+interface CoordinatorGuardState {
+  goalActive: boolean
+  nudgesSent: number
+  timer?: ReturnType<typeof setTimeout>
+}
+
+const DEFAULT_COORDINATOR_GUARD_DELAY_MS = 400
+const DEFAULT_MAX_COORDINATOR_NUDGES = 2
+
+function extractAgentStatusEvent(
+  args: readonly unknown[],
+): { readonly id: string; readonly status: 'idle' | 'running' } | undefined {
+  const first = args[0]
+  if (!first || typeof first !== 'object') return undefined
+  const obj = first as {
+    readonly id?: unknown
+    readonly sessionId?: unknown
+    readonly status?: unknown
+    readonly agent?: { readonly id?: unknown; readonly status?: unknown }
+  }
+  const second = args[1]
+  const rawId = typeof obj.id === 'string'
+    ? obj.id
+    : typeof obj.sessionId === 'string'
+      ? obj.sessionId
+      : typeof obj.agent?.id === 'string'
+        ? obj.agent.id
+        : undefined
+  const rawStatus = (second === 'idle' || second === 'running')
+    ? second
+    : (obj.status === 'idle' || obj.status === 'running')
+      ? obj.status
+      : (obj.agent?.status === 'idle' || obj.agent?.status === 'running')
+        ? obj.agent.status
+        : undefined
+  if (!rawId || !rawStatus) return undefined
+  return { id: rawId, status: rawStatus }
+}
+
+function extractAgentIdEvent(args: readonly unknown[]): string | undefined {
+  const first = args[0]
+  if (typeof first === 'string' && first) return first
+  if (!first || typeof first !== 'object') return undefined
+  const obj = first as { readonly id?: unknown; readonly sessionId?: unknown; readonly agent?: { readonly id?: unknown } }
+  if (typeof obj.id === 'string') return obj.id
+  if (typeof obj.sessionId === 'string') return obj.sessionId
+  if (typeof obj.agent?.id === 'string') return obj.agent.id
+  return undefined
+}
+
 export class SwarmService {
   readonly maxLiveWorkers: number
   readonly enableWorkspaces: boolean
@@ -193,6 +243,10 @@ export class SwarmService {
   private readonly activations = new Map<string, DshSubagentActivation>()
   /** Tracks worker sessionIds that explicitly posted during their current turn to avoid duplicate auto-mirrors. */
   private readonly postedInCurrentTurn = new Set<string>()
+  /** Tracks worker sessionIds that posted a `[done]` or `@mention` handoff during their current turn. */
+  private readonly actionablePostInTurn = new Set<string>()
+  /** Counts consecutive premature stops (no `[done]` / no `@mention` handoff) per worker sessionId. */
+  private readonly workerPrematureStops = new Map<string, number>()
   /** Deduplicates crash alerts when both `activation.result` and `subagent/end` fire for the same failure. */
   private readonly reportedFailureForTurn = new Set<string>()
   /** Tracks worker sessionIds intentionally interrupted/disposed by kill, replace, or interrupt. */
@@ -203,8 +257,16 @@ export class SwarmService {
   private readonly waiters = new Map<string, Set<BoardWaiter>>()
   /** Sliding-window timestamps per `${rootId}:${author}` for per-member board rate limiting. */
   private readonly postRateWindows = new Map<string, number[]>()
+  /** Per-root coordinator continuation guard state (prevents premature idle stalls with 0 working workers). */
+  private readonly coordinatorGuards = new Map<string, CoordinatorGuardState>()
   /** Optional workspace base directory override (used in tests). */
   workspaceRootDir?: string
+  /** Debounce delay before nudging an idle coordinator with 0 working workers (overridable in tests). */
+  coordinatorGuardDelayMs = DEFAULT_COORDINATOR_GUARD_DELAY_MS
+  /** Maximum automatic continuation nudges per stall episode before surfacing stall warning only. */
+  maxCoordinatorNudges = DEFAULT_MAX_COORDINATOR_NUDGES
+  /** Maximum automatic continuation nudges for a worker that ends a turn prematurely without `[done]` or `@mention`. */
+  maxWorkerNudges = DEFAULT_MAX_COORDINATOR_NUDGES
 
   constructor(
     private readonly ctx: DshHostContext,
@@ -230,6 +292,9 @@ export class SwarmService {
     await this.store.open(this.ctx)
     this.ctx.effect(() => () => {
       this.rejectAllWaiters('Swarm plugin unloaded.')
+      this.clearAllCoordinatorGuards()
+      this.workerPrematureStops.clear()
+      this.actionablePostInTurn.clear()
       for (const activation of this.activations.values()) {
         void activation.dispose().catch(() => undefined)
       }
@@ -238,7 +303,7 @@ export class SwarmService {
     }, 'dsh-plugin-swarm: store & waiters')
 
     // When a swarm worker finishes a turn without calling `swarm_post`, automatically
-    // mirror its final assistant text to the shared board and route any @mentions.
+    // nudge premature stops or mirror its final assistant text to the shared board.
     this.ctx.on('subagent/end', (info: DshSubagentRunEndInfo) => {
       void this.handleSubagentEnd(info).catch(() => undefined)
     })
@@ -246,9 +311,38 @@ export class SwarmService {
     // Clear per-turn markers whenever a child starts a new turn.
     this.ctx.on('subagent/start', (info: { readonly id: string }) => {
       this.postedInCurrentTurn.delete(info.id)
+      this.actionablePostInTurn.delete(info.id)
       this.reportedFailureForTurn.delete(info.id)
       this.interrupting.delete(info.id)
       this.markMemberRunning(info.id)
+    })
+
+    // Watch coordinator status transitions so an active swarm does not silently stall
+    // when the coordinator ends its turn with 0 working workers and no `[done]` post.
+    this.ctx.on('agent/status', (...args: unknown[]) => {
+      this.handleAgentStatus(args)
+    })
+
+    this.ctx.on('agent/disposed', (...args: unknown[]) => {
+      const id = extractAgentIdEvent(args)
+      if (id) {
+        this.clearCoordinatorGuard(id)
+        this.workerPrematureStops.delete(id)
+        this.actionablePostInTurn.delete(id)
+      }
+    })
+  }
+
+  /** Mark a root session's swarm goal as actively in flight (resets continuation-guard nudge budget). */
+  markGoalActive(root: DshAgent): void {
+    const existing = this.coordinatorGuards.get(root.id)
+    if (existing?.timer !== undefined) {
+      clearTimeout(existing.timer)
+      existing.timer = undefined
+    }
+    this.coordinatorGuards.set(root.id, {
+      goalActive: true,
+      nudgesSent: 0,
     })
   }
 
@@ -595,7 +689,11 @@ export class SwarmService {
     }
     const trimmed = title.trim()
     if (!trimmed) throw new Error('Swarm title must not be empty.')
-    return this.activate(root, trimmed)
+    const view = await this.activate(root, trimmed)
+    if (!isUser) {
+      this.markGoalActive(root)
+    }
+    return view
   }
 
   /** List available models across all registered DSH LLM providers. */
@@ -864,6 +962,7 @@ export class SwarmService {
       spawnedRecords.push(record)
     }
 
+    this.markGoalActive(root)
     const view = await this.getView(root)
     const spawnedSet = new Set(spawnedRecords.map(r => r.name))
     return {
@@ -918,6 +1017,11 @@ export class SwarmService {
     if (authorRole === 'worker' && (options.kind ?? 'message') === 'message' && isDonePost(trimmed)) {
       this.recordMemberDone(root, authorName, post.seq)
     }
+    if (authorRole === 'coordinator' && (options.kind ?? 'message') === 'message' && /^\s*\[done\]/i.test(trimmed)) {
+      this.clearCoordinatorGuard(root.id)
+    } else if (authorRole === 'worker' || isUser) {
+      this.resetCoordinatorNudgeBudget(root.id)
+    }
 
     // Wake any members currently blocked in `swarm_wait`.
     const wokenByWait = this.notifyWaiters(root, post)
@@ -928,6 +1032,11 @@ export class SwarmService {
     }
 
     const dispatchTargets = resolveDispatchTargets(mentions, authorName, activeNames)
+    if (!isUser && authorRole === 'worker' && (isDonePost(trimmed) || dispatchTargets.length > 0)) {
+      this.actionablePostInTurn.add(caller.id)
+      this.workerPrematureStops.delete(caller.id)
+    }
+
     const delivered: string[] = [...wokenByWait]
     const deliveredSet = new Set<string>(wokenByWait)
     const senderAgent = isUser ? root : caller
@@ -941,7 +1050,7 @@ export class SwarmService {
       const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
       const recipientHint = target.role === 'coordinator'
         ? `(Board head is now #${post.seq}. Judge this update: assign follow-up work via \`swarm_post\`, land/merge and \`kill\` finished workers, or post \`[done] <summary>\` (no \`@\`) and report to the user if all work is complete.)`
-        : `(You were @mentioned as @${targetName} at #${post.seq}. Act on this, post your update or handoff via \`swarm_post\` — start completion posts with \`@${targetOwner} [done] <summary>\` — then end your turn; do NOT call \`swarm_wait\` after finishing.)`
+        : `(You were @mentioned as @${targetName} at #${post.seq}. Execute this immediately with your tools — do NOT just acknowledge and stop. Post your update or handoff via \`swarm_post\` — start completion posts with \`@${targetOwner} [done] <summary>\` — then end your turn; do NOT call \`swarm_wait\` after finishing.)`
       const notificationText =
         `[Swarm Board #${post.seq}] @${authorName} posted:\n\n`
         + `${trimmed}\n\n`
@@ -974,6 +1083,7 @@ export class SwarmService {
           deliveredSet.add(targetName)
           if (target.role === 'worker' && options.kind !== 'system') {
             this.clearMemberDone(root, targetName)
+            this.workerPrematureStops.delete(target.sessionId)
             if (target.phase === 'failed' || targetState === 'stopped') {
               this.recordMemberHealthyRunning(root, targetName)
             }
@@ -1172,6 +1282,8 @@ export class SwarmService {
     }
     this.reportedFailureForTurn.delete(target.sessionId)
     this.postedInCurrentTurn.delete(target.sessionId)
+    this.actionablePostInTurn.delete(target.sessionId)
+    this.workerPrematureStops.delete(target.sessionId)
 
     const customMsg = params.message?.trim()
     const errorContext = target.lastError || target.lastStopReason
@@ -1310,6 +1422,8 @@ export class SwarmService {
     }
     this.deliveredDirectSeqs.delete(target.sessionId)
     this.postedInCurrentTurn.delete(target.sessionId)
+    this.actionablePostInTurn.delete(target.sessionId)
+    this.workerPrematureStops.delete(target.sessionId)
     this.reportedFailureForTurn.delete(target.sessionId)
     this.postRateWindows.delete(`${root.id}:${target.name}`)
 
@@ -1655,6 +1769,8 @@ export class SwarmService {
       }
       this.deliveredDirectSeqs.delete(target.sessionId)
       this.postedInCurrentTurn.delete(target.sessionId)
+      this.actionablePostInTurn.delete(target.sessionId)
+      this.workerPrematureStops.delete(target.sessionId)
       this.reportedFailureForTurn.delete(target.sessionId)
       this.postRateWindows.delete(`${root.id}:${target.name}`)
 
@@ -1730,6 +1846,7 @@ export class SwarmService {
     const target = state.members.find(m => m.name === name && !m.killed)
     if (!target) throw new Error(`No active member named "${name}".`)
     if (target.role === 'coordinator') {
+      this.clearCoordinatorGuard(root.id)
       root.cancel?.('user', { keepInbox: true })
     } else {
       this.interrupting.add(target.sessionId)
@@ -1764,7 +1881,7 @@ export class SwarmService {
     const rolePlaybook = isCoordinator
       ? [
           '### Coordinator Playbook',
-          '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Keep your turns short so you stay responsive to the user (quick read-only lookups to plan or answer the user are fine). If the user asks for something new mid-swarm, brief a worker for it instead of doing it inline.',
+          '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Run at most 1–2 quick read-only lookups to plan a split, and **never** end a turn mid-plan before dispatching workers. If the user asks for something new mid-swarm, brief a worker for it instead of doing it inline.',
           '- **Size & split cleanly**: keep the swarm lean (usually 2–4 workers; split only along truly independent files/targets — never let two authors edit the same file). Name workers for their job using lowercase letters, digits, and hyphens starting with a letter (`parser`, `auth-fix`, `verifier` — never `agent-1`). Pair every 2–4 authors (`workspace: "share"`) with 1 read-only verifier (`workspace: "inherit"`).',
           '- **Write complete, self-contained briefs**: a fresh worker has not seen this conversation unless `fork` is set. Every `brief` is public and must state: (1) owned files/scope, (2) what NOT to touch, (3) key context/constraints it cannot easily infer, and (4) exact done criteria — require workers to start completion posts with `@coordinator [done] <summary>` (e.g. `@coordinator [done] Updated src/parser.ts (branch ..., commit ...); tests pass.`).',
           '- **Model & backend discipline**: leave `model` and `provider` unset on `add` unless the user explicitly asked. Only call `models` or `model` when the user asks or a member hits model/rate-limit errors (state `reason`; never `kill` and `add` just to switch models).',
@@ -1774,16 +1891,18 @@ export class SwarmService {
           '  - When a worker is `stopped` or `FAILED` once, try `swarm({ action: "resume", name })` first (0 extra slots). If it fails repeatedly (`x2+`) or `resume` fails, use `swarm({ action: "replace", name, model? })` to hand off its task and isolated workspace at **0 net slots** (works even at full capacity).',
           '  - Keep `waiting` workers if follow-up work is coming; once a `[done]` worker\'s changes are landed (or a failed worker is unneeded), free its slot with `swarm({ action: "kill", name })`, `names: [...]`, or `filter: "done" | "failed"`. Killing a worker does NOT kill helpers it added.',
           '- **Waiting, stalls & wrap-up**:',
-          '  - To block synchronously inside your current turn for the next worker update, call `swarm_wait({ since })` (pass the highest `#seq` you have seen); it returns the new `messages` directly, so do NOT immediately call `swarm_read({ since })` again for the same range. If you are replying to the user or want to leave the chat idle, just end your turn (worker `@coordinator` posts will wake you).',
+          '  - **Never end your turn with 0 working workers** unless you have already posted `[done] <summary>` or are explicitly waiting for a user decision. Do NOT narrate a plan or stop after `title` / read-only lookups / `kill` without calling `swarm({ action: "add", ... })` or waking a worker — if no worker is running, nothing will wake you up.',
+          '  - Once at least one worker is `working`, either block synchronously via `swarm_wait({ since })` (pass the highest `#seq` you have seen; it returns new `messages` directly so do NOT immediately call `swarm_read({ since })` again) or briefly update the user and end your turn (worker `@coordinator` posts will wake you).',
           '  - If a `Stall Warning` appears or every worker is `waiting` while the goal is unfinished, unblock it immediately: route unaddressed results, re-ping unanswered mentions, `resume`/`replace` failed workers, or assign the next step.',
           '  - Before giving the final answer to the user, post one line `[done] <summary>` (with NO `@`) on the board.',
         ]
       : [
           '### Worker Playbook',
           '- **Stay in your lane**: own only what your brief assigns and never touch files owned by other workers.',
+          '- **Do not chat or stop mid-task**: the board is NOT a chat room. Do NOT call `swarm_post` (or emit a plain reply and end your turn) just to say "understood / starting / reading files now". Call your tools immediately and keep working until your slice is implemented and verified.',
           '- **Verify with evidence**: if you are a verifier, read the actual diffs/files and run tests/commands — never approve from another worker\'s summary alone. Report issues directly to the author by `@name` with exact `file:line` and repro steps (do NOT edit their files and do NOT CC `@coordinator` unless blocked); post `@coordinator [done] ...` once verified.',
-          `- **Doorbell addressing & \`[done]\` format**: \`@<name>\` is a wakeup doorbell, never a CC (every \`@mention\` wakes that agent and costs a turn). On peer handoffs (\`author <-> verifier\`), \`@mention\` only the next peer; tag \`@${workerOwner}\` when your final deliverable is ready, on a blocker/decision, or when no next peer exists. Start completion posts with \`[done]\` immediately after \`@mention\` (exact format: \`@${workerOwner} [done] <summary>\` — NEVER put \`[done]\` at the end).`,
-          '- **Commit & end your turn cleanly**: if you are in a `share`/`branch` workspace, `git add && git commit` your changes and include the branch name + commit hash in your `[done]` post (push to a remote only if asked). After posting your handoff or `[done]` via `swarm_post`, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait` (calling `swarm_wait` keeps you marked `working` in DSH; ending your turn puts you in `waiting` cleanly so future `@mentions` wake you).',
+          `- **Doorbell addressing & \`[done]\` format**: \`@<name>\` is a wakeup doorbell, never a CC (every \`@mention\` wakes that agent and costs a turn). Only call \`swarm_post\` when you have a final deliverable (\`@${workerOwner} [done] <summary>\`), a peer handoff (\`@<peer>\`), or a real blocker (\`@${workerOwner} ...\`). Start completion posts with \`[done]\` immediately after \`@mention\` (exact format: \`@${workerOwner} [done] <summary>\` — NEVER put \`[done]\` at the end).`,
+          '- **Commit & end your turn cleanly**: if you are in a `share`/`branch` workspace, `git add && git commit` your changes and include the branch name + commit hash in your `[done]` post (push to a remote only if asked). ONLY after posting your final `[done]` report, peer handoff, or blocker via `swarm_post`, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait` (calling `swarm_wait` keeps you marked `working` in DSH; ending your turn puts you in `waiting` cleanly so future `@mentions` wake you).',
           '- **Helpers**: do NOT spawn sub-helpers unless your brief explicitly requests it or your slice genuinely requires parallel sub-tasks. If you do spawn helpers, you may manage (`model`/`resume`/`replace`/`kill`) only helpers you added.',
         ]
 
@@ -1844,7 +1963,8 @@ export class SwarmService {
       ...(m.waitSince !== undefined ? { waitSince: m.waitSince } : {}),
       ...(m.wakeMode ? { wakeMode: m.wakeMode } : {}),
     }))
-    const stallWarning = this.computeStallWarning(state, liveMemberSummaries)
+    const goalActive = this.coordinatorGuards.get(root.id)?.goalActive === true
+    const stallWarning = this.computeStallWarning(state, liveMemberSummaries, goalActive)
 
     const rosterLines = activeMembers.map(m => {
       const liveState = this.computeMemberState(m)
@@ -1883,6 +2003,7 @@ export class SwarmService {
         : '')
 
     const isCoordinator = selfName === COORDINATOR_NAME
+    const needsSpawnHint = isCoordinator && goalActive && liveWorkers.length === 0 && !stallWarning
     const lines = [
       `### Live Swarm State ("${state.title}")`,
       `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
@@ -1891,6 +2012,9 @@ export class SwarmService {
         ? [`**Storage Warning**: durable storage unavailable${this.store.lastError ? ` (${this.store.lastError})` : ''}; board state is in-memory only.`]
         : []),
       ...(isCoordinator && stallWarning ? [`**Stall Warning**: ${stallWarning}`] : []),
+      ...(needsSpawnHint
+        ? ['**Action Required**: 0 workers are live — spawn worker(s) with `swarm({ action: "add", ... })` before ending your turn (or post `[done] <summary>` if complete).']
+        : []),
       '',
       '### Swarm Roster',
       ...rosterLines,
@@ -1962,7 +2086,8 @@ export class SwarmService {
     })
 
     const liveWorkers = state.members.filter(m => m.role === 'worker' && !m.killed).length
-    const stallWarning = this.computeStallWarning(state, members)
+    const goalActive = this.coordinatorGuards.get(root.id)?.goalActive === true
+    const stallWarning = this.computeStallWarning(state, members, goalActive)
     const etag = this.computeViewEtag(state, members, head, stallWarning)
     const availableModels = includeModels ? await this.listModels(root, true) : undefined
 
@@ -2000,14 +2125,26 @@ export class SwarmService {
   private computeStallWarning(
     state: SwarmStateSnapshot,
     members: readonly Pick<SwarmMemberView, 'name' | 'role' | 'state' | 'phase' | 'lastReadSeq' | 'waitSince' | 'wakeMode'>[],
+    goalActive = false,
   ): string | undefined {
-    if (!state.active || state.posts.length === 0) return undefined
+    if (!state.active) return undefined
     const liveMembers = members.filter(m => m.state !== 'killed')
     const liveWorkers = liveMembers.filter(m => m.role === 'worker')
-    if (liveWorkers.length === 0) return undefined
     const isActivelyWorking = (m: Pick<SwarmMemberView, 'state' | 'waitSince' | 'wakeMode'>): boolean =>
       m.state === 'working' && !(m.waitSince !== undefined && m.wakeMode && m.wakeMode !== 'working')
     if (liveMembers.some(isActivelyWorking)) return undefined
+
+    const lastNonSystem = [...state.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
+    if (lastNonSystem && lastNonSystem.author === COORDINATOR_NAME && /^\s*\[done\]/i.test(lastNonSystem.content)) {
+      return undefined
+    }
+
+    if (liveWorkers.length === 0) {
+      if (goalActive || lastNonSystem) {
+        return 'Possible stall: @coordinator is idle with 0 live workers and no [done] summary; spawn worker(s) with swarm({ action: "add", ... }) or post [done] to wrap up.'
+      }
+      return undefined
+    }
 
     const failedWorkers = liveWorkers.filter(m => m.phase === 'failed')
     if (failedWorkers.length > 0) {
@@ -2015,11 +2152,7 @@ export class SwarmService {
       return `Action needed: ${names} stopped abnormally; use resume, replace (0 net slots), or kill to recover.`
     }
 
-    const lastNonSystem = [...state.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
     if (!lastNonSystem) return undefined
-    if (lastNonSystem.author === COORDINATOR_NAME && /^\s*\[done\]/i.test(lastNonSystem.content)) {
-      return undefined
-    }
 
     const activeNames = liveMembers.map(m => m.name)
     for (const member of liveMembers) {
@@ -2331,12 +2464,13 @@ export class SwarmService {
       info.assignment,
       '',
       '### Execution & Reporting Rules',
+      '- **Start executing immediately — do NOT post "starting / reading files" chatter**: do NOT call `swarm_post` or end your turn just to acknowledge the brief or announce a plan. Use your tools right away and keep working until your assigned task is complete and verified.',
       '- Stay strictly within your assigned scope; do not edit files owned by other workers.',
       ...(info.workspaceMode !== 'inherit'
         ? [`- Before reporting done, \`git add && git commit\` your changes in \`${info.workspacePath}\` (push to a remote only if explicitly asked).`]
         : []),
-      `- Report handoffs and completion on the board via \`swarm_post\`. Put \`[done]\` right after the \`@mention\` (never at the end), e.g.: ${doneExample}`,
-      '- After calling `swarm_post` with your handoff or `[done]` report, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait`.',
+      `- Only call \`swarm_post\` when you have a real deliverable, peer handoff (\`@<peer>\`), or blocker (\`@${info.spawnedBy} ...\`). Put \`[done]\` right after the \`@mention\` (never at the end), e.g.: ${doneExample}`,
+      '- ONLY after calling `swarm_post` with your final `[done]` report, peer handoff, or blocker, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait`.',
       `- Cite earlier posts by \`#seq\` (e.g. \`#${info.boardSeq}\`) and call \`swarm_read({ seqs: [...] })\` or \`swarm_read({ since: 0 })\` if you need earlier board history. Do not spawn sub-helpers unless your assignment requires it.`,
     ]
     if (info.coldForkContext) {
@@ -2577,16 +2711,21 @@ export class SwarmService {
   }
 
   /**
-   * Auto-mirror a swarm worker's final assistant output onto the shared board
-   * if the worker ended its turn without explicitly calling `swarm_post`,
-   * surface abnormal stopReasons as visible failures, and run lightweight
-   * park-guard compensation for healthy turns that ended with unread `@mentions`.
+   * Handle worker turn completion:
+   *  - Surface abnormal `stopReason`s as visible failures
+   *  - Run Park Guard if unread `@mentions` exist
+   *  - Run Worker Continuation Guard if the worker stopped prematurely without `[done]` or `@mention` handoff
+   *  - Auto-mirror final assistant output onto the board (or alert owner on silent stall once nudges are exhausted)
    */
   private async handleSubagentEnd(info: DshSubagentRunEndInfo): Promise<void> {
     this.activations.delete(info.id)
     const didPostExplicitly = this.postedInCurrentTurn.has(info.id)
     if (didPostExplicitly) {
       this.postedInCurrentTurn.delete(info.id)
+    }
+    const didPostActionable = this.actionablePostInTurn.has(info.id)
+    if (didPostActionable) {
+      this.actionablePostInTurn.delete(info.id)
     }
 
     const text = (info.lastAssistantMessage ?? [])
@@ -2622,14 +2761,108 @@ export class SwarmService {
 
       this.recordMemberIdle(agent, member.name, info.stopReason || 'completed')
 
+      const activeMembers = state.members.filter(m => !m.killed)
+      const activeNameSet = new Set(activeMembers.map(m => m.name))
+      const textMentions = text ? extractMentions(text, activeNameSet) : []
+      const textIsActionable = Boolean(text && (textMentions.length > 0 || isDonePost(text)))
+      const ownerName = member.spawnedBy ?? COORDINATOR_NAME
+
+      // Check for unread @mentions first (Park Guard takes precedence over premature-stop nudging).
+      const hasUnreadMentions = () => {
+        const curState = this.stateOf(agent.session)
+        const curMember = curState.members.find(m => m.name === member.name && !m.killed)
+        if (!curMember) return { curMember: undefined, lastRead: 0, unreadMentions: [] as SwarmBoardPost[] }
+        const lastRead = curMember.lastReadSeq ?? 0
+        const lastNudged = curMember.lastNudgedSeq ?? 0
+        const activeNames = curState.members.filter(m => !m.killed).map(m => m.name)
+        const unreadMentions = curState.posts.filter(p =>
+          p.seq > lastRead
+          && p.seq > lastNudged
+          && p.author !== member.name
+          && (p.kind === 'message' || p.kind === 'brief')
+          && resolveDispatchTargets(p.mentions, p.author, activeNames).includes(member.name),
+        )
+        return { curMember, lastRead, unreadMentions }
+      }
+
+      const sendParkGuardNudge = async (): Promise<boolean> => {
+        const { curMember, lastRead, unreadMentions } = hasUnreadMentions()
+        if (!curMember || unreadMentions.length === 0) return false
+        const newestUnread = unreadMentions[unreadMentions.length - 1]!
+        this.recordMemberNudged(agent, member.name, newestUnread.seq)
+
+        const seqList = unreadMentions.map(p => `#${p.seq} (@${p.author})`).join(', ')
+        const preview = unreadMentions
+          .slice(-3)
+          .map(p => {
+            const snippet = p.content.length > 240 ? `${p.content.slice(0, 240)}...` : p.content
+            return `[#${p.seq}] @${p.author}: ${snippet}`
+          })
+          .join('\n')
+
+        try {
+          await this.ctx.subagents.sendMessage(
+            agent,
+            curMember.sessionId,
+            [{
+              type: 'text',
+              text: `[Swarm Park Guard] You ended your turn with unread board message(s) mentioning you: ${seqList}.\n\n`
+                + `${preview}\n\n`
+                + `Read full context with \`swarm_read({ since: ${lastRead} })\`, reply via \`swarm_post\` if action is needed, then end your turn.`,
+            }],
+            { signal: new AbortController().signal },
+          )
+        } catch {
+          // Best-effort compensation nudge.
+        }
+        return true
+      }
+
+      // Worker Continuation Guard: catch premature stops (status-only `swarm_post`, 1-sentence
+      // ack/plan in plain text, or empty output with no `[done]` and no `@mention` handoff).
+      const isPrematureStop = member.doneSeq === undefined && (
+        (didPostExplicitly && !didPostActionable)
+        || (!didPostExplicitly && !textIsActionable)
+      )
+
+      if (isPrematureStop) {
+        if (await sendParkGuardNudge()) {
+          return
+        }
+        const prevNudges = this.workerPrematureStops.get(info.id) ?? 0
+        if (prevNudges < this.maxWorkerNudges) {
+          this.workerPrematureStops.set(info.id, prevNudges + 1)
+          const reasonDetail = didPostExplicitly
+            ? 'You posted a status update without `[done]` or any `@mention` handoff and ended your turn.'
+            : text
+              ? 'You replied in plain text without completing your task or calling `swarm_post` with `[done]` or a `@mention` handoff.'
+              : 'You ended your turn without calling `swarm_post` or producing any output.'
+          try {
+            await this.ctx.subagents.sendMessage(
+              agent,
+              member.sessionId,
+              [{
+                type: 'text',
+                text: `[Swarm Worker Guard] ${reasonDetail} `
+                  + `Do NOT chat on the board or stop after acknowledging/planning — execute your tools now to finish your assigned work, verify it, `
+                  + `and call \`swarm_post({ message: "@${ownerName} [done] <summary>" })\` (or \`@${ownerName} <blocker>\` if genuinely blocked) before ending your turn.`,
+              }],
+              { signal: new AbortController().signal },
+            )
+            return
+          } catch {
+            // If direct wake fails, fall through to board mirror/alert so owner is notified.
+          }
+        }
+      }
+
       let didRespond = didPostExplicitly
 
       if (!didPostExplicitly && text) {
-        const activeMembers = state.members.filter(m => !m.killed)
-        const activeNames = new Set(activeMembers.map(m => m.name))
-        const mentions = extractMentions(text, activeNames)
-        const fallbackMention = mentions.length > 0 ? mentions : (member.spawnedBy ? [member.spawnedBy] : [COORDINATOR_NAME])
-        const content = mentions.length > 0
+        this.workerPrematureStops.delete(info.id)
+        this.resetCoordinatorNudgeBudget(agent.id)
+        const fallbackMention = textMentions.length > 0 ? textMentions : [ownerName]
+        const content = textMentions.length > 0
           ? text
           : `@${fallbackMention[0]} ${text}`
 
@@ -2664,7 +2897,7 @@ export class SwarmService {
           const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
           const mirrorHint = target.role === 'coordinator'
             ? `(Board head is now #${post.seq}. Judge this update: assign follow-up work via \`swarm_post\`, land/merge and \`kill\` finished workers, or post \`[done] <summary>\` (no \`@\`) and report to the user if all work is complete.)`
-            : `(You were @mentioned as @${targetName} at #${post.seq}. Act on this, post your update via \`swarm_post\` — use \`@${targetOwner} [done] <summary>\` if finished — then end your turn.)`
+            : `(You were @mentioned as @${targetName} at #${post.seq}. Execute this immediately with your tools — do NOT just acknowledge and stop. Post your update via \`swarm_post\` — use \`@${targetOwner} [done] <summary>\` if finished — then end your turn.)`
           try {
             await this.ctx.subagents.sendMessage(
               workerAgent,
@@ -2680,6 +2913,50 @@ export class SwarmService {
             }
           } catch {
             // Best-effort delivery.
+          }
+        }
+      } else if (isPrematureStop) {
+        // Worker exhausted continuation nudges with empty output or status-only posts: alert owner so swarm cannot stall silently.
+        this.workerPrematureStops.delete(info.id)
+        this.resetCoordinatorNudgeBudget(agent.id)
+        const owner = activeMembers.find(m => m.name === ownerName)
+        const alertContent = `@${owner?.name ?? COORDINATOR_NAME} Worker @${member.name} stopped repeatedly without posting \`[done]\` or a \`@mention\` handoff. Check its progress, send a follow-up via \`@${member.name}\`, or use \`resume\` / \`replace\`.`
+        const post = this.appendBoardPost(agent, {
+          author: 'system',
+          authorRole: 'system',
+          content: alertContent,
+          mentions: owner ? [owner.name] : [],
+          kind: 'system',
+        })
+        const wokenByWait = this.notifyWaiters(agent, post)
+        if (owner && owner.name !== member.name && !wokenByWait.has(owner.name)) {
+          const alertText = `[Swarm Alert #${post.seq}] ${alertContent}`
+          const workerAgent = this.ctx.agents.get(member.sessionId)
+          try {
+            if (workerAgent) {
+              await this.ctx.subagents.sendMessage(
+                workerAgent,
+                owner.sessionId,
+                [{ type: 'text', text: alertText }],
+                { signal: new AbortController().signal },
+              )
+            } else if (owner.role === 'coordinator' && typeof agent.steer === 'function') {
+              agent.steer({
+                id: `swarm-stall-${post.id}`,
+                role: 'user',
+                content: [{ type: 'text', text: alertText }],
+                source: { kind: 'user' },
+              })
+            } else {
+              await this.ctx.subagents.sendMessage(
+                agent,
+                owner.sessionId,
+                [{ type: 'text', text: alertText }],
+                { signal: new AbortController().signal },
+              )
+            }
+          } catch {
+            // Best-effort owner notification.
           }
         }
       }
@@ -2698,54 +2975,144 @@ export class SwarmService {
       }
 
       // Lightweight Park Guard: if the worker ended its turn with unread @mentions
-      // (e.g. arrived while working, failed initial wake, or ended silently without responding),
-      // send a single compensation nudge tracked by `lastNudgedSeq` to prevent repeat nudges.
-      const latestState = this.stateOf(agent.session)
-      const latestMember = latestState.members.find(m => m.name === member.name && !m.killed)
-      if (!latestMember) return
-
-      const lastRead = latestMember.lastReadSeq ?? 0
-      const lastNudged = latestMember.lastNudgedSeq ?? 0
-      const activeNames = latestState.members.filter(m => !m.killed).map(m => m.name)
-      const unreadMentions = latestState.posts.filter(p =>
-        p.seq > lastRead
-        && p.seq > lastNudged
-        && p.author !== member.name
-        && (p.kind === 'message' || p.kind === 'brief')
-        && resolveDispatchTargets(p.mentions, p.author, activeNames).includes(member.name),
-      )
-
-      if (unreadMentions.length > 0) {
-        const newestUnread = unreadMentions[unreadMentions.length - 1]!
-        this.recordMemberNudged(agent, member.name, newestUnread.seq)
-
-        const seqList = unreadMentions.map(p => `#${p.seq} (@${p.author})`).join(', ')
-        const preview = unreadMentions
-          .slice(-3)
-          .map(p => {
-            const snippet = p.content.length > 240 ? `${p.content.slice(0, 240)}...` : p.content
-            return `[#${p.seq}] @${p.author}: ${snippet}`
-          })
-          .join('\n')
-
-        try {
-          await this.ctx.subagents.sendMessage(
-            agent,
-            latestMember.sessionId,
-            [{
-              type: 'text',
-              text: `[Swarm Park Guard] You ended your turn with unread board message(s) mentioning you: ${seqList}.\n\n`
-                + `${preview}\n\n`
-                + `Read full context with \`swarm_read({ since: ${lastRead} })\`, reply via \`swarm_post\` if action is needed, then end your turn.`,
-            }],
-            { signal: new AbortController().signal },
-          )
-        } catch {
-          // Best-effort compensation nudge.
-        }
-      }
-
+      // (e.g. arrived while working), send a single compensation nudge tracked by `lastNudgedSeq`.
+      await sendParkGuardNudge()
       return
     }
+  }
+
+  private handleAgentStatus(args: readonly unknown[]): void {
+    const parsed = extractAgentStatusEvent(args)
+    if (!parsed) return
+    const agent = this.ctx.agents.get(parsed.id)
+    if (!agent) return
+    const root = this.rootOf(agent)
+    if (agent.id !== root.id) return
+    const state = this.stateOf(root.session)
+    if (!state.active) return
+
+    const guard = this.coordinatorGuards.get(root.id)
+    if (!guard || !guard.goalActive) return
+
+    if (parsed.status === 'running') {
+      if (guard.timer !== undefined) {
+        clearTimeout(guard.timer)
+        guard.timer = undefined
+      }
+      return
+    }
+
+    this.scheduleCoordinatorGuard(root, guard)
+  }
+
+  private scheduleCoordinatorGuard(root: DshAgent, guard: CoordinatorGuardState): void {
+    if (guard.timer !== undefined) {
+      clearTimeout(guard.timer)
+      guard.timer = undefined
+    }
+    const delayMs = Math.max(0, this.coordinatorGuardDelayMs)
+    guard.timer = setTimeout(() => {
+      guard.timer = undefined
+      this.evaluateCoordinatorGuard(root.id)
+    }, delayMs)
+  }
+
+  private evaluateCoordinatorGuard(rootId: string): void {
+    const root = this.ctx.agents.get(rootId)
+    if (!root || root.status === 'running' || typeof root.steer !== 'function') return
+
+    const guard = this.coordinatorGuards.get(rootId)
+    if (!guard || !guard.goalActive) return
+
+    const state = this.stateOf(root.session)
+    if (!state.active) return
+
+    const lastNonSystem = [...state.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
+    if (lastNonSystem && lastNonSystem.author === COORDINATOR_NAME && /^\s*\[done\]/i.test(lastNonSystem.content)) {
+      this.clearCoordinatorGuard(rootId)
+      return
+    }
+
+    // If coordinator is currently blocked in `swarm_wait`, do not nudge.
+    const rootWaiters = this.waiters.get(rootId)
+    if (rootWaiters && [...rootWaiters].some(w => w.memberName === COORDINATOR_NAME)) {
+      return
+    }
+
+    const liveMembers = state.members.filter(m => !m.killed)
+    const liveWorkers = liveMembers.filter(m => m.role === 'worker')
+    const workingWorkers = liveWorkers.filter(m => this.computeMemberState(m) === 'working')
+    if (workingWorkers.length > 0) return
+
+    if (guard.nudgesSent >= this.maxCoordinatorNudges) return
+    guard.nudgesSent += 1
+
+    const failedWorkers = liveWorkers.filter(m => m.phase === 'failed')
+    const coordRecord = liveMembers.find(m => m.name === COORDINATOR_NAME)
+    const coordLastRead = coordRecord?.lastReadSeq ?? 0
+    const activeNames = liveMembers.map(m => m.name)
+    const unreadCoordMentions = state.posts.filter(p =>
+      p.seq > coordLastRead
+      && p.author !== COORDINATOR_NAME
+      && (p.kind === 'message' || p.kind === 'brief')
+      && resolveDispatchTargets(p.mentions, p.author, activeNames).includes(COORDINATOR_NAME),
+    )
+
+    let nudgeText: string
+    if (liveWorkers.length === 0) {
+      nudgeText = [
+        '[Swarm Continuation Guard] You ended your turn with 0 live workers and no `[done]` post on the board. Because no worker is running, nothing will wake you up and the swarm is stalled.',
+        'Do NOT just describe a plan — take action right now:',
+        '- Call `swarm({ action: "add", name, brief, workspace: "share"|"inherit" })` to spawn worker(s) in this turn; OR',
+        '- If the user\'s goal is already complete, post `[done] <summary>` (no `@`) via `swarm_post` and give your final summary.',
+        '(Only stop without acting if you are genuinely blocked waiting for an explicit user answer.)',
+      ].join('\n')
+    } else if (failedWorkers.length > 0) {
+      const failedNames = failedWorkers.map(m => `@${m.name}`).join(', ')
+      nudgeText = `[Swarm Continuation Guard] You ended your turn with 0 working workers while ${failedNames} failed. Recover via \`swarm({ action: "resume" | "replace" | "kill", name })\` now so the swarm does not stall.`
+    } else if (unreadCoordMentions.length > 0) {
+      const seqList = unreadCoordMentions.map(p => `#${p.seq} (@${p.author})`).join(', ')
+      nudgeText = `[Swarm Continuation Guard] You ended your turn with 0 working workers and unread mention(s) for \`@coordinator\` (${seqList}). Call \`swarm_read({ since: ${coordLastRead} })\`, process the updates, and dispatch next steps or post \`[done] <summary>\`.`
+    } else {
+      nudgeText = [
+        '[Swarm Continuation Guard] You ended your turn with 0 working workers and no `[done]` post on the board. Nothing will wake you up automatically.',
+        '- If work remains: wake an idle worker via `swarm_post` with `@<name>`, or spawn new worker(s) with `swarm({ action: "add", ... })`.',
+        '- If all work is done: merge/verify any isolated branches, `kill` finished workers if appropriate, and post `[done] <summary>` (no `@`) via `swarm_post`.',
+        '(Only stop without acting if you are genuinely blocked waiting for an explicit user answer.)',
+      ].join('\n')
+    }
+
+    root.steer({
+      id: `swarm-coord-guard-${Date.now()}-${randomBytes(3).toString('hex')}`,
+      role: 'user',
+      content: [{ type: 'text', text: nudgeText }],
+      source: { kind: 'user' },
+    })
+  }
+
+  private resetCoordinatorNudgeBudget(rootId: string): void {
+    const guard = this.coordinatorGuards.get(rootId)
+    if (!guard) return
+    guard.nudgesSent = 0
+  }
+
+  private clearCoordinatorGuard(rootId: string): void {
+    const guard = this.coordinatorGuards.get(rootId)
+    if (!guard) return
+    if (guard.timer !== undefined) {
+      clearTimeout(guard.timer)
+      guard.timer = undefined
+    }
+    this.coordinatorGuards.delete(rootId)
+  }
+
+  private clearAllCoordinatorGuards(): void {
+    for (const guard of this.coordinatorGuards.values()) {
+      if (guard.timer !== undefined) {
+        clearTimeout(guard.timer)
+        guard.timer = undefined
+      }
+    }
+    this.coordinatorGuards.clear()
   }
 }

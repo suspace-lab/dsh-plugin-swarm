@@ -100,13 +100,14 @@ export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): 
 
         // Activate swarm and hand the user's goal to the coordinator.
         const view = await swarm.activate(root)
+        swarm.markGoalActive?.(root)
         const kickOff = [
           `[Swarm Mode Activated — "${view.title}"]`,
-          'You are `@coordinator`. Follow the Coordinator Playbook in your system prompt and launch this swarm now:',
+          'You are `@coordinator`. Follow the Coordinator Playbook in your system prompt and launch this swarm immediately:',
           '1. Do NOT implement the task yourself — only run 1–2 quick read-only lookups if needed to plan a clean, non-overlapping split (stay lean: usually 2–4 workers; pair authors with a read-only verifier).',
-          '2. Set a concise swarm title with `swarm({ action: "title", title: "..." })`.',
-          '3. Spawn workers with `swarm({ action: "add", name, brief, workspace: "share"|"inherit" })` (`"share"` for parallel authors, `"inherit"` for readers/verifiers). Every `brief` must be self-contained (owned files, do-not-touch boundaries, key context, and done criteria requiring `@coordinator [done] <summary>`). Leave `model` and `provider` unset unless the user explicitly asked.',
-          '4. After spawning, either wait synchronously via `swarm_wait({ since: <board head from add> })` or briefly reply to the user with your plan and end your turn (worker `@coordinator` posts will wake you automatically).',
+          '2. Set a concise swarm title with `swarm({ action: "title", title: "..." })` (you may call `title` and `add` in the same step).',
+          '3. You MUST spawn workers in this turn with `swarm({ action: "add", name, brief, workspace: "share"|"inherit" })` (`"share"` for parallel authors, `"inherit"` for readers/verifiers). Every `brief` must be self-contained (owned files, do-not-touch boundaries, key context, and done criteria requiring `@coordinator [done] <summary>`). Leave `model` and `provider` unset unless the user explicitly asked.',
+          '4. Do NOT end your turn with a plan, progress note, or confirmation request before spawning at least one worker — if you end your turn with 0 working workers, nothing will wake you up and the swarm will stall. Only after spawning workers should you either wait via `swarm_wait({ since: <board head from add> })` or briefly reply to the user and end your turn (worker `@coordinator` posts will wake you automatically).',
           '',
           `User goal:\n${input}`,
         ].join('\n')
