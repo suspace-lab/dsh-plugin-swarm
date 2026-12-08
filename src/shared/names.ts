@@ -171,6 +171,7 @@ export function resolveDispatchTargets(
   mentions: readonly string[],
   senderName: string,
   activeMemberNames: readonly string[],
+  options: { readonly excludeFromAll?: ReadonlySet<string> } = {},
 ): string[] {
   const lowerSender = senderName.toLowerCase()
   const targets: string[] = []
@@ -179,6 +180,7 @@ export function resolveDispatchTargets(
     const lowerMention = mention.toLowerCase()
     if (lowerMention === 'all') {
       for (const name of activeMemberNames) {
+        if (options.excludeFromAll?.has(name)) continue
         if (name.toLowerCase() !== lowerSender && !seen.has(name)) {
           seen.add(name)
           targets.push(name)

@@ -24,10 +24,12 @@ import type {
   DshAgent,
   DshContentBlock,
   DshHostContext,
+  DshLlmModelEntry,
   DshSandboxPolicy,
   DshSession,
   DshSubagentActivation,
   DshSubagentRunEndInfo,
+  DshToolExecution,
   SwarmBoardPost,
   SwarmKillFilter,
   SwarmMemberPhase,
@@ -69,6 +71,109 @@ const NORMAL_STOP_REASONS = new Set([
   'pause_turn',
 ])
 
+const READ_ONLY_BLOCKED_TOOLS = new Set([
+  'write',
+  'edit',
+  'multi_edit',
+  'multiedit',
+  'apply_patch',
+  'patch',
+  'delete',
+  'remove',
+  'move',
+  'rename',
+  'mkdir',
+  'notebook_edit',
+  'write_file',
+  'edit_file',
+  'delete_file',
+  'create_file',
+  'remove_file',
+  'move_file',
+  'rename_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+  'append_file',
+  'save_file',
+  'patch_file',
+  'str_replace_editor',
+  'insert_text',
+])
+
+const READ_ONLY_BLOCKED_TOOL_PREFIXES = [
+  'write_',
+  'edit_',
+  'delete_',
+  'create_',
+  'remove_',
+  'move_',
+  'rename_',
+  'patch_',
+  'apply_patch',
+] as const
+
+const READ_ONLY_BLOCKED_TOOL_KINDS = new Set(['edit', 'delete', 'move'])
+
+const SHELL_TOOL_NAMES = new Set(['bash', 'pwsh', 'powershell', 'shell', 'run_command', 'terminal', 'pty'])
+
+function stripShellQuotedStrings(command: string): string {
+  return command
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+}
+
+function extractShellCommandText(args: unknown): string | undefined {
+  if (typeof args === 'string') return args
+  if (!args || typeof args !== 'object') return undefined
+  const rec = args as Record<string, unknown>
+  for (const key of ['command', 'cmd', 'CommandLine', 'script', 'input']) {
+    if (typeof rec[key] === 'string' && rec[key].trim()) return rec[key]
+  }
+  return undefined
+}
+
+function findMutatingShellOperation(args: unknown): string | undefined {
+  const raw = extractShellCommandText(args)
+  if (!raw) return undefined
+  const unquoted = stripShellQuotedStrings(raw)
+
+  const gitWrite = unquoted.match(
+    /(?:^|[;&|\n]\s*)git(?:\s+-[cC]\s+\S+)*\s+(add|commit|push|merge|rebase|reset|checkout|switch|cherry-pick|revert|clean|apply|am|stash|tag|rm|mv)\b/i,
+  )
+  if (gitWrite) return `git ${gitWrite[1]!.toLowerCase()}`
+
+  if (/(?:^|[;&|\n]\s*)git(?:\s+-[cC]\s+\S+)*\s+branch\s+-[dDmM]\b/i.test(unquoted)) {
+    return 'git branch mutation'
+  }
+
+  const fsCmd = unquoted.match(
+    /(?:^|[;&|\n]\s*)(?:sudo\s+)?(rm|mv|cp|mkdir|rmdir|touch|truncate|chmod|chown|install|dd|tee)\b/,
+  )
+  if (fsCmd) return fsCmd[1]!
+
+  const inplace = unquoted.match(/(?:^|[;&|\n]\s*)(sed|perl)\b[^\n;&|]*\s-i(?:\b|\S)/)
+  if (inplace) return `${inplace[1]!} -i`
+
+  const pkgMut = unquoted.match(
+    /(?:^|[;&|\n]\s*)(?:sudo\s+)?(npm|pnpm|yarn|bun|pip|pip3|uv|cargo|apt|apt-get|brew)\s+(install|i|add|remove|rm|uninstall|update|upgrade|publish|link|unlink)\b/i,
+  )
+  if (pkgMut) return `${pkgMut[1]!.toLowerCase()} ${pkgMut[2]!.toLowerCase()}`
+
+  // Detect output file redirection (`>` / `>>`) while allowing fd merges (`2>&1`) and `/dev/null`.
+  const redir = unquoted.match(/(?:^|[^0-9&])(>>?)\s*(?!&|\/dev\/null\b)(\S+)/)
+  if (redir) return `output redirection (${redir[1]})`
+
+  return undefined
+}
+
+function isMutatingToolName(toolName: string, toolKind?: string): boolean {
+  if (toolKind && READ_ONLY_BLOCKED_TOOL_KINDS.has(toolKind.toLowerCase())) return true
+  const normalized = toolName.trim().toLowerCase()
+  if (READ_ONLY_BLOCKED_TOOLS.has(normalized)) return true
+  return READ_ONLY_BLOCKED_TOOL_PREFIXES.some(prefix => normalized.startsWith(prefix))
+}
+
 type ClassifiedStopReason = 'normal' | 'aborted' | 'refusal' | 'max-tokens' | 'error'
 
 function classifyStopReason(stopReason: string | undefined): ClassifiedStopReason {
@@ -81,12 +186,72 @@ function classifyStopReason(stopReason: string | undefined): ClassifiedStopReaso
   return 'error'
 }
 
+function normalizeReasoningEffort(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function isResetReasoningEffort(raw: string): boolean {
+  return raw.trim().toLowerCase() === 'default'
+}
+
+function sanitizeModelRef(
+  ref: Readonly<{ provider: string; model: string; reasoningEffort?: string }> | undefined,
+): SwarmModelRef | undefined {
+  if (!ref?.provider || !ref.model) return undefined
+  const effort = normalizeReasoningEffort(ref.reasoningEffort)
+  return {
+    provider: ref.provider,
+    model: ref.model,
+    ...(effort ? { reasoningEffort: effort } : {}),
+  }
+}
+
+function extractModelReasoningMeta(entry: DshLlmModelEntry): {
+  readonly reasoningEfforts?: readonly string[]
+  readonly defaultReasoningEffort?: string
+} {
+  let efforts: string[] | undefined
+  if (entry.reasoningEfforts === false) {
+    efforts = []
+  } else if (Array.isArray(entry.reasoning?.efforts)) {
+    efforts = entry.reasoning.efforts
+      .map(v => (typeof v === 'string' ? v.trim() : ''))
+      .filter(Boolean)
+  } else if (Array.isArray(entry.reasoningEfforts)) {
+    efforts = entry.reasoningEfforts
+      .map(v => (typeof v === 'string' ? v.trim() : ''))
+      .filter(Boolean)
+  } else if (entry.reasoningEfforts && typeof entry.reasoningEfforts === 'object') {
+    efforts = Object.keys(entry.reasoningEfforts)
+      .map(k => k.trim())
+      .filter(Boolean)
+  }
+
+  const uniqueEfforts = efforts ? [...new Set(efforts)] : undefined
+  const defaultEffort = normalizeReasoningEffort(entry.reasoning?.defaultEffort ?? entry.defaultReasoningEffort)
+  return {
+    ...(uniqueEfforts !== undefined ? { reasoningEfforts: uniqueEfforts } : {}),
+    ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+  }
+}
+
+function formatModelRouteLabel(ref: SwarmModelRef): string {
+  return ref.reasoningEffort
+    ? `${ref.provider}/${ref.model} (effort=${ref.reasoningEffort})`
+    : `${ref.provider}/${ref.model}`
+}
+
 export interface SwarmAddParams {
   readonly name: string
   readonly brief: string
   readonly model?: string
+  readonly reasoningEffort?: string
   readonly workspace?: SwarmWorkspaceMode
   readonly fork?: string
+  readonly isolated?: boolean
+  readonly readOnly?: boolean
   readonly n?: number
   readonly tasks?: readonly string[]
   /** Optional explicit DSH subagent backend provider (e.g. `spawn`, `fork`, `codex`, `claude-code`). */
@@ -95,7 +260,8 @@ export interface SwarmAddParams {
 
 export interface SwarmModelSwitchParams {
   readonly name?: string
-  readonly model: string
+  readonly model?: string
+  readonly reasoningEffort?: string
   readonly reason?: string
 }
 
@@ -103,6 +269,7 @@ export interface SwarmResumeParams {
   readonly name: string
   readonly message?: string
   readonly model?: string
+  readonly reasoningEffort?: string
 }
 
 export interface SwarmReplaceParams {
@@ -110,6 +277,9 @@ export interface SwarmReplaceParams {
   readonly newName?: string
   readonly brief?: string
   readonly model?: string
+  readonly reasoningEffort?: string
+  readonly isolated?: boolean
+  readonly readOnly?: boolean
   readonly preserveWorkspace?: boolean
   readonly provider?: string
 }
@@ -308,6 +478,14 @@ export class SwarmService {
       void this.handleSubagentEnd(info).catch(() => undefined)
     })
 
+    // Register monotonic tool guard for read-only and isolated workers when DSH exposes `ctx.tools.guard`.
+    if (typeof this.ctx.tools.guard === 'function') {
+      this.ctx.effect(
+        () => this.ctx.tools.guard!((execution) => this.guardToolExecution(execution)),
+        'dsh-plugin-swarm: tool guard',
+      )
+    }
+
     // Clear per-turn markers whenever a child starts a new turn.
     this.ctx.on('subagent/start', (info: { readonly id: string }) => {
       this.postedInCurrentTurn.delete(info.id)
@@ -315,6 +493,10 @@ export class SwarmService {
       this.reportedFailureForTurn.delete(info.id)
       this.interrupting.delete(info.id)
       this.markMemberRunning(info.id)
+      const childAgent = this.ctx.agents.get(info.id)
+      if (childAgent && this.isReadOnly(childAgent)) {
+        void this.applyReadOnlySandbox(info.id)
+      }
     })
 
     // Watch coordinator status transitions so an active swarm does not silently stall
@@ -390,6 +572,52 @@ export class SwarmService {
   isActive(caller: DshAgent): boolean {
     const root = this.rootOf(caller)
     return this.stateOf(root.session).active
+  }
+
+  /** Look up the Swarm member record for a live Agent, if registered in an active swarm. */
+  memberRecordOf(agent: DshAgent | undefined): SwarmMemberRecord | undefined {
+    if (!agent) return undefined
+    const root = this.rootOf(agent)
+    const state = this.stateOf(root.session)
+    if (!state.active) return undefined
+    return state.members.find(m => m.sessionId === agent.id)
+  }
+
+  /** True when the calling agent is a worker running in isolated (blind / zero-context) mode. */
+  isIsolated(caller: DshAgent | undefined): boolean {
+    return this.memberRecordOf(caller)?.isolated === true
+  }
+
+  /** True when the calling agent is a worker running in host-enforced read-only mode. */
+  isReadOnly(caller: DshAgent | undefined): boolean {
+    return this.memberRecordOf(caller)?.readOnly === true
+  }
+
+  /** Monotonic host-side tool guard enforcing `read_only` and `isolated` boundaries. */
+  guardToolExecution(execution: Readonly<DshToolExecution>): string | undefined {
+    const agent = execution.agent
+    if (!agent) return undefined
+    const member = this.memberRecordOf(agent)
+    if (!member || member.killed) return undefined
+
+    const normalizedName = execution.name.trim().toLowerCase()
+    if (member.isolated && normalizedName === 'swarm_read') {
+      return `Isolated worker @${member.name} cannot read board history via "swarm_read".`
+    }
+
+    if (member.readOnly) {
+      if (isMutatingToolName(execution.name, execution.definition?.kind)) {
+        return `Read-only worker @${member.name} cannot invoke mutating tool "${execution.name}".`
+      }
+      if (SHELL_TOOL_NAMES.has(normalizedName)) {
+        const mutatingOp = findMutatingShellOperation(execution.arguments ?? execution.args)
+        if (mutatingOp) {
+          return `Read-only worker @${member.name} cannot execute mutating shell command (${mutatingOp}). Only read-only inspection and verification commands are permitted.`
+        }
+      }
+    }
+
+    return undefined
   }
 
   /** Resolve the roster name of a live Agent (`coordinator` or its registered worker name). */
@@ -508,6 +736,10 @@ export class SwarmService {
     const root = this.rootOf(caller)
     const state = this.stateOf(root.session)
     const callerName = this.rosterNameOf(caller)
+    const selfRecord = state.members.find(m => m.name === callerName)
+    if (selfRecord?.isolated) {
+      throw new Error(`Permission denied: @${callerName} is running in isolated (blind) mode and cannot read board history.`)
+    }
     const head = headSeqOf(state)
     const limit = Math.min(200, Math.max(1, params.limit ?? 20))
 
@@ -549,8 +781,6 @@ export class SwarmService {
     await this.activate(root)
 
     const callerName = this.rosterNameOf(caller)
-    const mentionsOnly = params.mentionsOnly !== false
-    const since = Math.max(0, Math.floor(params.since))
     const state = this.stateOf(root.session)
     const selfRecord = state.members.find(m => m.name === callerName)
 
@@ -558,12 +788,23 @@ export class SwarmService {
       throw new Error(`Member "@${callerName}" has been killed and cannot wait on the board.`)
     }
 
-    const activeNames = state.members.filter(m => !m.killed).map(m => m.name)
+    const isIsolated = selfRecord?.isolated === true
+    const mentionsOnly = isIsolated ? true : params.mentionsOnly !== false
+    const since = isIsolated
+      ? Math.max(0, Math.floor(params.since), selfRecord?.spawnSeq ?? 0)
+      : Math.max(0, Math.floor(params.since))
+
+    const activeMembers = state.members.filter(m => !m.killed)
+    const activeNames = activeMembers.map(m => m.name)
+    const isolatedNames = new Set(activeMembers.filter(m => m.isolated).map(m => m.name))
     const head = headSeqOf(state)
     const postsAfter = state.posts.filter(p => p.seq > since)
+    const visiblePostsAfter = isIsolated
+      ? postsAfter.filter(p => this.postMatchesWaiter(p, callerName, true, activeNames, isolatedNames))
+      : postsAfter
 
     // `wait_check`: if a matching post already arrived after `since`, wake immediately to prevent lost wakeup.
-    const alreadyMatching = postsAfter.some(p => this.postMatchesWaiter(p, callerName, mentionsOnly, activeNames))
+    const alreadyMatching = visiblePostsAfter.some(p => this.postMatchesWaiter(p, callerName, mentionsOnly, activeNames, isolatedNames))
     if (alreadyMatching) {
       this.recordMemberRead(root, callerName, head)
       this.recordMemberWait(root, callerName, 'working', since)
@@ -572,7 +813,7 @@ export class SwarmService {
         immediate: true,
         head,
         since,
-        posts: postsAfter,
+        posts: visiblePostsAfter,
       }
     }
 
@@ -712,6 +953,7 @@ export class SwarmService {
             const key = `${provider.id}/${model.id}`
             if (seen.has(key)) continue
             seen.add(key)
+            const reasoningMeta = extractModelReasoningMeta(model)
             results.push({
               provider: provider.id,
               providerName: provider.name,
@@ -719,6 +961,7 @@ export class SwarmService {
               name: model.name,
               ...(model.description ? { description: model.description } : {}),
               display: key,
+              ...reasoningMeta,
             })
           }
         } catch {
@@ -815,15 +1058,37 @@ export class SwarmService {
       }
     }
 
+    const callerIsIsolated = !isUser && callerRecord?.isolated === true
+    const callerIsReadOnly = !isUser && callerRecord?.readOnly === true
+    if (callerIsIsolated && params.isolated === false) {
+      throw new Error(`Permission denied: isolated worker @${callerName} cannot spawn non-isolated helpers.`)
+    }
+    if (callerIsReadOnly && params.readOnly === false) {
+      throw new Error(`Permission denied: read-only worker @${callerName} cannot spawn writable helpers.`)
+    }
+    const isolated = params.isolated === true || callerIsIsolated
+    const readOnly = params.readOnly === true || callerIsReadOnly
+
+    if (isolated && params.fork?.trim()) {
+      throw new Error('Cannot combine `isolated: true` with `fork`: isolated workers start with zero conversation and board context.')
+    }
+
     const workspaceMode: SwarmWorkspaceMode = params.workspace ?? 'inherit'
+    if (readOnly && workspaceMode !== 'inherit') {
+      throw new Error(`Read-only workers must use \`workspace: "inherit"\` (got "${workspaceMode}").`)
+    }
     if (workspaceMode !== 'inherit' && !this.enableWorkspaces) {
       throw new Error(`Workspace mode "${workspaceMode}" is disabled by plugin configuration.`)
     }
 
-    // Resolve model selection (default: inherit caller's current model).
-    const resolvedModel = params.model
-      ? await this.resolveModelSpec(caller, params.model)
-      : this.modelRefOf(caller)
+    // Resolve model & reasoning effort selection (default: inherit caller's current route).
+    const modelSelection = await this.resolveModelSelection(caller, {
+      model: params.model,
+      reasoningEffort: params.reasoningEffort,
+      fallbackModel: this.modelRefOf(caller),
+    })
+    const resolvedModel = modelSelection.modelRef
+    const resolvedAgentOptions = modelSelection.agentOptions
 
     // Resolve spawn parent & backend provider (supports `fork` from coordinator or any member,
     // including killed/stopped members via board-history handover when no longer loaded in memory).
@@ -899,6 +1164,8 @@ export class SwarmService {
         gitBranch: provisioned.gitBranch,
         assignment: assignmentText,
         boardSeq: post.seq,
+        ...(isolated ? { isolated: true } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
         ...(coldForkContext ? { coldForkContext } : {}),
       })
 
@@ -913,13 +1180,7 @@ export class SwarmService {
           parent: spawnParent,
           signal,
           delivery: 'caller',
-          ...(resolvedModel ? {
-            agentOptions: {
-              provider: resolvedModel.provider,
-              model: resolvedModel.model,
-              ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
-            },
-          } : {}),
+          ...(resolvedAgentOptions ? { agentOptions: resolvedAgentOptions } : {}),
           ...(this.maxDepth !== undefined ? { maxDepth: this.maxDepth } : {}),
         })
       } catch (error) {
@@ -934,6 +1195,9 @@ export class SwarmService {
 
       if (provisioned.mode === 'share') {
         await this.registerShareWritableRoot(activation.childId, baseCwd)
+      }
+      if (readOnly) {
+        await this.applyReadOnlySandbox(activation.childId)
       }
 
       this.activations.set(activation.childId, activation)
@@ -951,6 +1215,9 @@ export class SwarmService {
         ...(provisioned.gitBranch ? { gitBranch: provisioned.gitBranch } : {}),
         brief: assignmentText,
         ...(forkedFrom ? { forkedFrom } : {}),
+        ...(isolated ? { isolated: true } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+        spawnSeq: post.seq,
         killed: false,
         createdAt: Date.now(),
         lastReadSeq: post.seq,
@@ -1031,7 +1298,8 @@ export class SwarmService {
       }
     }
 
-    const dispatchTargets = resolveDispatchTargets(mentions, authorName, activeNames)
+    const isolatedNames = new Set(activeMembers.filter(m => m.isolated).map(m => m.name))
+    const dispatchTargets = resolveDispatchTargets(mentions, authorName, activeNames, { excludeFromAll: isolatedNames })
     if (!isUser && authorRole === 'worker' && (isDonePost(trimmed) || dispatchTargets.length > 0)) {
       this.actionablePostInTurn.add(caller.id)
       this.workerPrematureStops.delete(caller.id)
@@ -1146,8 +1414,21 @@ export class SwarmService {
       throw new Error(`Worker "${targetName}" is currently working. Wait until it is waiting (idle) before switching its model.`)
     }
 
-    const nextModel = await this.resolveModelSpec(caller, params.model)
+    if (!params.model?.trim() && !params.reasoningEffort?.trim()) {
+      throw new Error('Specify `model`, `reasoning_effort`, or both when switching model settings.')
+    }
+
     const targetAgent = this.ctx.agents.get(target.sessionId)
+    const previousModel = sanitizeModelRef(targetAgent?.model?.current()) ?? target.model ?? this.modelRefOf(targetAgent)
+    const modelSelection = await this.resolveModelSelection(caller, {
+      model: params.model,
+      reasoningEffort: params.reasoningEffort,
+      fallbackModel: previousModel ?? this.modelRefOf(caller),
+    })
+    const nextModel = modelSelection.modelRef
+    if (!nextModel) {
+      throw new Error(`Cannot change reasoning effort for @${targetName}: current model is unknown. Specify \`model\` explicitly.`)
+    }
 
     if (target.role === 'coordinator') {
       if (!targetAgent?.model) {
@@ -1165,9 +1446,15 @@ export class SwarmService {
       targetAgent.model.select(nextModel)
       await this.ctx.sessions.flush(targetAgent.session)
     } else {
+      const replaceArgs = [
+        `action: "replace"`,
+        `name: "${targetName}"`,
+        ...(params.model?.trim() ? [`model: "${params.model.trim()}"`] : []),
+        ...(params.reasoningEffort?.trim() ? [`reasoning_effort: "${params.reasoningEffort.trim()}"`] : []),
+      ].join(', ')
       throw new Error(
         `Worker "${targetName}" is stopped and this DSH runtime does not expose cold subagent model selection. `
-        + `Use \`swarm({ action: "replace", name: "${targetName}", model: "${params.model}" })\` to switch models while preserving its workspace (0 net slots), or resume @${targetName} first.`,
+        + `Use \`swarm({ ${replaceArgs} })\` to switch while preserving its workspace (0 net slots), or resume @${targetName} first.`,
       )
     }
 
@@ -1175,27 +1462,43 @@ export class SwarmService {
       ...current,
       members: patchMember(current.members, targetName, member => ({ ...member, model: nextModel })),
     }))
-    const modelLabel = `${nextModel.provider}/${nextModel.model}`
+    const modelRouteLabel = formatModelRouteLabel(nextModel)
+    const modelChanged = !previousModel
+      || previousModel.provider !== nextModel.provider
+      || previousModel.model !== nextModel.model
     const reasonSuffix = params.reason ? ` (${params.reason})` : ''
+    const switchSummary = modelChanged
+      ? `Switched @${targetName} to model \`${modelRouteLabel}\`${reasonSuffix}.`
+      : nextModel.reasoningEffort
+        ? `Switched @${targetName} reasoning effort to \`${nextModel.reasoningEffort}\` (model \`${nextModel.provider}/${nextModel.model}\`)${reasonSuffix}.`
+        : `Reset @${targetName} reasoning effort to default (model \`${nextModel.provider}/${nextModel.model}\`)${reasonSuffix}.`
     this.appendBoardPost(root, {
       author: 'system',
       authorRole: 'system',
-      content: `Switched @${targetName} to model \`${modelLabel}\`${reasonSuffix}.`,
+      content: switchSummary,
       mentions: [targetName],
       kind: 'model-switch',
     })
 
-    // Notify the worker about the model switch so it can resume any unfinished work.
+    // Notify the worker about the model/effort switch so it can resume any unfinished work.
     if (target.role === 'worker' && targetName !== callerName) {
       const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
+      const switchNotice = modelChanged
+        ? `Your model has been switched to ${modelRouteLabel}${reasonSuffix}.`
+        : nextModel.reasoningEffort
+          ? `Your reasoning effort has been switched to ${nextModel.reasoningEffort} (model ${nextModel.provider}/${nextModel.model})${reasonSuffix}.`
+          : `Your reasoning effort has been reset to default (model ${nextModel.provider}/${nextModel.model})${reasonSuffix}.`
+      const readMissedHint = target.isolated
+        ? ''
+        : `read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\`, `
       try {
         await this.ctx.subagents.sendMessage(
           isUser ? root : caller,
           target.sessionId,
           [{
             type: 'text',
-            text: `[Swarm System] Your model has been switched to ${modelLabel}${reasonSuffix}. `
-              + `Your conversation history is intact; read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\`, `
+            text: `[Swarm System] ${switchNotice} `
+              + `Your conversation history is intact; ${readMissedHint}`
               + `resume unfinished work, report via \`swarm_post\` (use \`@${targetOwner} [done] <summary>\` when finished), and end your turn.`,
           }],
           { signal },
@@ -1249,11 +1552,20 @@ export class SwarmService {
       throw new Error(`Worker "@${targetName}" is already working. Use \`swarm_post\` with \`@${targetName}\` to steer it.`)
     }
 
-    // Optional model switch before resuming.
+    // Optional model / reasoning effort switch before resuming.
     let nextModelLabel: string | undefined
-    if (params.model?.trim()) {
-      const nextModel = await this.resolveModelSpec(caller, params.model)
+    if (params.model?.trim() || params.reasoningEffort?.trim()) {
       const targetAgent = this.ctx.agents.get(target.sessionId)
+      const fallbackModel = sanitizeModelRef(targetAgent?.model?.current()) ?? target.model ?? this.modelRefOf(targetAgent) ?? this.modelRefOf(caller)
+      const modelSelection = await this.resolveModelSelection(caller, {
+        model: params.model,
+        reasoningEffort: params.reasoningEffort,
+        fallbackModel,
+      })
+      const nextModel = modelSelection.modelRef
+      if (!nextModel) {
+        throw new Error(`Cannot change reasoning effort for @${targetName}: current model is unknown. Specify \`model\` explicitly.`)
+      }
       if (typeof this.ctx.subagents.selectModel === 'function') {
         const authority = isUser
           ? ({ kind: 'user' } as const)
@@ -1263,16 +1575,22 @@ export class SwarmService {
         targetAgent.model.select(nextModel)
         await this.ctx.sessions.flush(targetAgent.session)
       } else {
+        const replaceArgs = [
+          `action: "replace"`,
+          `name: "${targetName}"`,
+          ...(params.model?.trim() ? [`model: "${params.model.trim()}"`] : []),
+          ...(params.reasoningEffort?.trim() ? [`reasoning_effort: "${params.reasoningEffort.trim()}"`] : []),
+        ].join(', ')
         throw new Error(
-          `Cannot switch model for stopped worker "@${targetName}" in place (runtime lacks cold selectModel). `
-          + `Use \`swarm({ action: "replace", name: "${targetName}", model: "${params.model}" })\` to switch models while preserving its workspace (0 net slots).`,
+          `Cannot switch model/effort for stopped worker "@${targetName}" in place (runtime lacks cold selectModel). `
+          + `Use \`swarm({ ${replaceArgs} })\` to switch while preserving its workspace (0 net slots).`,
         )
       }
       this.updateState(root, current => ({
         ...current,
         members: patchMember(current.members, targetName, member => ({ ...member, model: nextModel })),
       }))
-      nextModelLabel = `${nextModel.provider}/${nextModel.model}`
+      nextModelLabel = formatModelRouteLabel(nextModel)
     }
 
     // Drop any stale activation handle (do NOT delete the workspace).
@@ -1293,12 +1611,18 @@ export class SwarmService {
       ? `Check your workspace at \`${target.workspacePath}\` (\`git status\`) before continuing. `
       : ''
     const targetOwner = target.spawnedBy ?? COORDINATOR_NAME
+    const readCustomHint = target.isolated
+      ? 'Report'
+      : `Read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\`, report`
+    const readDefaultHint = target.isolated
+      ? 'Continue your assignment. '
+      : `Read any missed board posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\` and continue your assignment. `
     const resumeText = customMsg
       ? `[Swarm Resume by @${isUser ? 'user' : callerName}${nextModelLabel ? `, model=${nextModelLabel}` : ''}]\n\n${customMsg}\n\n`
-        + `(Read any missed posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\`, report progress or \`@${targetOwner} [done] <summary>\` via \`swarm_post\`, then end your turn.)`
+        + `(${readCustomHint} progress or \`@${targetOwner} [done] <summary>\` via \`swarm_post\`, then end your turn.)`
       : `[Swarm Resume by @${isUser ? 'user' : callerName}${nextModelLabel ? `, model=${nextModelLabel}` : ''}] `
         + `${errorContext}${wsHint}`
-        + `Read any missed board posts via \`swarm_read({ since: ${target.lastReadSeq ?? 0} })\` and continue your assignment. `
+        + readDefaultHint
         + `Report progress or \`@${targetOwner} [done] <summary>\` via \`swarm_post\`, then end your turn.`
 
     try {
@@ -1387,11 +1711,33 @@ export class SwarmService {
       throw new Error(`Worker "${newName}" already exists in this swarm. Pick a different replacement name.`)
     }
 
-    const resolvedModel = params.model?.trim()
-      ? await this.resolveModelSpec(caller, params.model)
-      : (target.model ?? this.modelRefOf(caller))
+    const callerIsIsolated = !isUser && callerRecord?.isolated === true
+    const callerIsReadOnly = !isUser && callerRecord?.readOnly === true
+    if (callerIsIsolated && params.isolated === false) {
+      throw new Error(`Permission denied: isolated worker @${callerName} cannot downgrade a replacement to non-isolated mode.`)
+    }
+    if (callerIsReadOnly && params.readOnly === false) {
+      throw new Error(`Permission denied: read-only worker @${callerName} cannot downgrade a replacement to writable mode.`)
+    }
+    const isolated = params.isolated !== undefined ? params.isolated : (target.isolated === true || callerIsIsolated)
+    const readOnly = params.readOnly !== undefined ? params.readOnly : (target.readOnly === true || callerIsReadOnly)
 
-    const preserveWorkspace = params.preserveWorkspace !== false
+    const modelSelection = await this.resolveModelSelection(caller, {
+      model: params.model,
+      reasoningEffort: params.reasoningEffort,
+      fallbackModel: target.model ?? this.modelRefOf(caller),
+    })
+    const resolvedModel = modelSelection.modelRef
+    const resolvedAgentOptions = modelSelection.agentOptions
+
+    if (readOnly && target.workspaceMode !== 'inherit' && params.preserveWorkspace === true) {
+      throw new Error(
+        `Cannot set \`read_only: true\` while preserving isolated ${target.workspaceMode} workspace from @${targetName}. `
+        + 'Pass `preserve_workspace: false` or keep the replacement writable.',
+      )
+    }
+
+    const preserveWorkspace = !readOnly && params.preserveWorkspace !== false
     const canTransferWorkspace = preserveWorkspace
       && target.workspaceMode !== 'inherit'
       && !target.workspaceTransferred
@@ -1428,14 +1774,17 @@ export class SwarmService {
     this.postRateWindows.delete(`${root.id}:${target.name}`)
 
     // 2. Provision a workspace only if we are NOT inheriting the old worker's isolated workspace.
-    let workspaceMode: SwarmWorkspaceMode = target.workspaceMode
-    let workspacePath = target.workspacePath
-    let gitBranch = target.gitBranch
+    let workspaceMode: SwarmWorkspaceMode = readOnly ? 'inherit' : target.workspaceMode
+    let workspacePath = readOnly ? baseCwd : target.workspacePath
+    let gitBranch = readOnly ? undefined : target.gitBranch
     let provisionedFresh = false
 
     if (!canTransferWorkspace) {
+      const targetProvisionMode: SwarmWorkspaceMode = readOnly || target.workspaceMode === 'inherit' || !this.enableWorkspaces
+        ? 'inherit'
+        : target.workspaceMode
       const provisioned = await provisionWorkerWorkspace({
-        mode: target.workspaceMode === 'inherit' || !this.enableWorkspaces ? 'inherit' : target.workspaceMode,
+        mode: targetProvisionMode,
         baseCwd,
         sessionId: root.id,
         workerName: newName,
@@ -1447,9 +1796,11 @@ export class SwarmService {
       provisionedFresh = provisioned.mode !== 'inherit'
     }
 
-    const sourcePosts = state.posts
-      .filter(p => p.author === targetName || p.mentions.includes(targetName))
-      .slice(-15)
+    const sourcePosts = isolated
+      ? []
+      : state.posts
+          .filter(p => p.author === targetName || p.mentions.includes(targetName))
+          .slice(-15)
 
     const handoverNote = [
       target.lastError || target.lastStopReason
@@ -1478,13 +1829,19 @@ export class SwarmService {
       gitBranch,
       assignment: assignmentText,
       boardSeq: post.seq,
-      coldForkContext: {
-        sourceName: targetName,
-        sourceState: target.phase === 'failed' ? 'failed' : 'stopped',
-        ...(target.brief ? { sourceBrief: target.brief } : {}),
-        ...(handoverNote ? { handoverNote } : {}),
-        sourcePosts,
-      },
+      ...(isolated ? { isolated: true } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
+      ...(!isolated
+        ? {
+            coldForkContext: {
+              sourceName: targetName,
+              sourceState: target.phase === 'failed' ? 'failed' : 'stopped',
+              ...(target.brief ? { sourceBrief: target.brief } : {}),
+              ...(handoverNote ? { handoverNote } : {}),
+              sourcePosts,
+            },
+          }
+        : {}),
     })
 
     const backend = params.provider?.trim() || this.defaultSpawnProvider
@@ -1499,13 +1856,7 @@ export class SwarmService {
         parent: caller,
         signal,
         delivery: 'caller',
-        ...(resolvedModel ? {
-          agentOptions: {
-            provider: resolvedModel.provider,
-            model: resolvedModel.model,
-            ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
-          },
-        } : {}),
+        ...(resolvedAgentOptions ? { agentOptions: resolvedAgentOptions } : {}),
         ...(this.maxDepth !== undefined ? { maxDepth: this.maxDepth } : {}),
       })
     } catch (error) {
@@ -1527,6 +1878,9 @@ export class SwarmService {
 
     if (workspaceMode === 'share') {
       await this.registerShareWritableRoot(activation.childId, baseCwd)
+    }
+    if (readOnly) {
+      await this.applyReadOnlySandbox(activation.childId)
     }
 
     this.activations.set(activation.childId, activation)
@@ -1552,7 +1906,10 @@ export class SwarmService {
       workspacePath,
       ...(gitBranch ? { gitBranch } : {}),
       brief: assignmentText,
-      forkedFrom: targetName,
+      ...(!isolated ? { forkedFrom: targetName } : {}),
+      ...(isolated ? { isolated: true } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
+      spawnSeq: post.seq,
       killed: false,
       createdAt: Date.now(),
       lastReadSeq: post.seq,
@@ -1877,14 +2234,17 @@ export class SwarmService {
     const selfName = this.rosterNameOf(agent)
     const selfRecord = state.members.find(m => m.name === selfName)
     const isCoordinator = selfName === COORDINATOR_NAME
+    const isSelfIsolated = selfRecord?.isolated === true
+    const isSelfReadOnly = selfRecord?.readOnly === true
     const workerOwner = selfRecord?.spawnedBy ?? COORDINATOR_NAME
     const rolePlaybook = isCoordinator
       ? [
           '### Coordinator Playbook',
           '- **Do not do the technical work**: coding, investigations, builds/tests, and review fixes go to workers. Read what comes back, judge it, and decide next steps. Run at most 1–2 quick read-only lookups to plan a split, and **never** end a turn mid-plan before dispatching workers. If the user asks for something new mid-swarm, brief a worker for it instead of doing it inline.',
-          '- **Size & split cleanly**: keep the swarm lean (usually 2–4 workers; split only along truly independent files/targets — never let two authors edit the same file). Name workers for their job using lowercase letters, digits, and hyphens starting with a letter (`parser`, `auth-fix`, `verifier` — never `agent-1`). Pair every 2–4 authors (`workspace: "share"`) with 1 read-only verifier (`workspace: "inherit"`).',
+          '- **Size & split cleanly**: keep the swarm lean (usually 2–4 workers; split only along truly independent files/targets — never let two authors edit the same file). Name workers for their job using lowercase letters, digits, and hyphens starting with a letter (`parser`, `auth-fix`, `verifier` — never `agent-1`). Pair every 2–4 authors (`workspace: "share"`) with 1 read-only verifier (`workspace: "inherit"`, `read_only: true`).',
           '- **Write complete, self-contained briefs**: a fresh worker has not seen this conversation unless `fork` is set. Every `brief` is public and must state: (1) owned files/scope, (2) what NOT to touch, (3) key context/constraints it cannot easily infer, and (4) exact done criteria — require workers to start completion posts with `@coordinator [done] <summary>` (e.g. `@coordinator [done] Updated src/parser.ts (branch ..., commit ...); tests pass.`).',
-          '- **Model & backend discipline**: leave `model` and `provider` unset on `add` unless the user explicitly asked. Only call `models` or `model` when the user asks or a member hits model/rate-limit errors (state `reason`; never `kill` and `add` just to switch models).',
+          '- **Isolation & read-only controls**: pass `read_only: true` (with `workspace: "inherit"`) for verifiers, reviewers, and researchers to enforce host-side read-only tool/sandbox guards. Pass `isolated: true` (cannot combine with `fork`) for blind/zero-context evaluation or independent review — an isolated worker sees NO peer roster, NO board history, cannot call `swarm_read`, and is skipped by `@all` (wake it only via direct `@<name>`).',
+          '- **Model, thinking effort & backend discipline**: leave `model`, `reasoning_effort`, and `provider` unset on `add` unless the user asked or a specific role clearly benefits from tuning `reasoning_effort` (e.g., `high`/`max` for deep architecture/review/debugging, `off`/`low` for quick mechanical lookups; check `swarm({ action: "models" })` for model-supported effort levels, or pass `"default"` to reset). Only call `model` to switch routes or adjust `reasoning_effort` (state `reason`; never `kill` and `add` just to change model/effort).',
           '- **Member states**: `working` = mid-turn (messages queue for when it finishes; do not expect an immediate reply or kill it prematurely); `waiting` = idle at zero cost (hand it follow-up work via `@name`); `stopped` = unloaded (`@name` or `resume` revives it); `killed` = permanent tombstone (name cannot be reused).',
           '- **Land isolated work BEFORE `kill`**: `workspace: "share"` creates a git worktree from `HEAD` (uncommitted edits in the parent repo are NOT copied). Require authors to `git add && git commit` inside their workspace and include their branch + commit hash in `[done]`. Before `kill`, merge each branch into the main workspace (e.g. `git merge <branch>`, or delegate multi-branch integration to an `integrator` worker on `workspace: "inherit"`) and verify tests pass. Push to a remote only if the user asks. NEVER pass `force: true` to `kill` just to bypass an unlanded-work error unless you intentionally want to discard those changes.',
           `- **Recover failures & manage slots (cap ${state.maxLiveWorkers})**:`,
@@ -1899,6 +2259,12 @@ export class SwarmService {
       : [
           '### Worker Playbook',
           '- **Stay in your lane**: own only what your brief assigns and never touch files owned by other workers.',
+          ...(isSelfReadOnly
+            ? ['- **Read-only mode (host-enforced)**: you are strictly read-only. Do NOT attempt to write, edit, patch, or delete files or run mutating shell commands; use read/search tools and read-only verification commands only.']
+            : []),
+          ...(isSelfIsolated
+            ? ['- **Isolated (blind) mode**: you have zero prior conversation history, no peer roster visibility, and no board history access. Rely strictly on your assignment brief and the files/evidence you inspect directly.']
+            : []),
           '- **Do not chat or stop mid-task**: the board is NOT a chat room. Do NOT call `swarm_post` (or emit a plain reply and end your turn) just to say "understood / starting / reading files now". Call your tools immediately and keep working until your slice is implemented and verified.',
           '- **Verify with evidence**: if you are a verifier, read the actual diffs/files and run tests/commands — never approve from another worker\'s summary alone. Report issues directly to the author by `@name` with exact `file:line` and repro steps (do NOT edit their files and do NOT CC `@coordinator` unless blocked); post `@coordinator [done] ...` once verified.',
           `- **Doorbell addressing & \`[done]\` format**: \`@<name>\` is a wakeup doorbell, never a CC (every \`@mention\` wakes that agent and costs a turn). Only call \`swarm_post\` when you have a final deliverable (\`@${workerOwner} [done] <summary>\`), a peer handoff (\`@<peer>\`), or a real blocker (\`@${workerOwner} ...\`). Start completion posts with \`[done]\` immediately after \`@mention\` (exact format: \`@${workerOwner} [done] <summary>\` — NEVER put \`[done]\` at the end).`,
@@ -1906,9 +2272,30 @@ export class SwarmService {
           '- **Helpers**: do NOT spawn sub-helpers unless your brief explicitly requests it or your slice genuinely requires parallel sub-tasks. If you do spawn helpers, you may manage (`model`/`resume`/`replace`/`kill`) only helpers you added.',
         ]
 
+    const boardRules = isSelfIsolated
+      ? [
+          '### Shared Message Board Rules (Isolated Mode)',
+          `- Use \`swarm_post\` to send your final \`@${workerOwner} [done] <summary>\` report or blockers.`,
+          '- Board history (`swarm_read`) and peer roster inspection are disabled in isolated mode; work strictly from your brief and direct workspace inspection.',
+          '- Never poll `swarm({ action: "status" })` in a loop. Post via `swarm_post` and end your turn.',
+        ]
+      : [
+          '### Shared Message Board Rules',
+          '- Use `swarm_post` to post updates, questions, handoffs, or `[done]` reports to the public board.',
+          '- `@<name>` is a wakeup doorbell, never a CC (supports exact names, shard prefixes like `@coder` for `coder-1..k`, and `@all` strictly for swarm-wide rules/decisions — never for routine status).',
+          '- Cite earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or paraphrase another member\'s full report into a new post.',
+          '- Use `swarm_read({ since, limit, seqs })` to read full untruncated board history (`since: 0` from the start, or `seqs: [4]` for a specific post).',
+          '- Never poll `swarm({ action: "status" })` in a loop. Coordinator may wait with `swarm_wait({ since })` (returns new posts directly); workers should post via `swarm_post` and end their turn.',
+        ]
+
+    const modeBadges = [
+      ...(isSelfIsolated ? ['isolated'] : []),
+      ...(isSelfReadOnly ? ['read-only'] : []),
+    ]
+
     const lines = [
       '## Active Swarm Mode',
-      `Your roster name is \`@${selfName}\` (role: ${isCoordinator ? 'coordinator' : 'worker'}).`,
+      `Your roster name is \`@${selfName}\` (role: ${isCoordinator ? 'coordinator' : 'worker'}${modeBadges.length > 0 ? `, mode: ${modeBadges.join(', ')}` : ''}).`,
       ...(selfRecord?.spawnedBy ? [`You were spawned by \`@${selfRecord.spawnedBy}\`. Report final deliverables and blockers to \`@${selfRecord.spawnedBy}\` on the board.`] : []),
       ...(selfRecord?.workspaceMode && selfRecord.workspaceMode !== 'inherit'
         ? [`Your isolated workspace (${selfRecord.workspaceMode}) is at \`${selfRecord.workspacePath}\` on branch \`${selfRecord.gitBranch ?? 'HEAD'}\`.`]
@@ -1916,12 +2303,7 @@ export class SwarmService {
       '',
       ...rolePlaybook,
       '',
-      '### Shared Message Board Rules',
-      '- Use `swarm_post` to post updates, questions, handoffs, or `[done]` reports to the public board.',
-      '- `@<name>` is a wakeup doorbell, never a CC (supports exact names, shard prefixes like `@coder` for `coder-1..k`, and `@all` strictly for swarm-wide rules/decisions — never for routine status).',
-      '- Cite earlier board posts by `#seq` (e.g. `#4`) — never copy-paste or paraphrase another member\'s full report into a new post.',
-      '- Use `swarm_read({ since, limit, seqs })` to read full untruncated board history (`since: 0` from the start, or `seqs: [4]` for a specific post).',
-      '- Never poll `swarm({ action: "status" })` in a loop. Coordinator may wait with `swarm_wait({ since })` (returns new posts directly); workers should post via `swarm_post` and end their turn.',
+      ...boardRules,
     ]
 
     if (options.includeLiveContext) {
@@ -1944,6 +2326,19 @@ export class SwarmService {
 
     const selfName = this.rosterNameOf(agent)
     const selfRecord = state.members.find(m => m.name === selfName)
+
+    // Isolated (blind) workers receive ZERO peer roster and ZERO board history.
+    if (selfRecord?.isolated === true) {
+      const modeDesc = selfRecord.readOnly
+        ? 'isolated (blind — no peer roster or board history), read-only (host-enforced)'
+        : 'isolated (blind — no peer roster or board history)'
+      return [
+        `### Live Swarm State ("${state.title}")`,
+        `Mode: ${modeDesc}.`,
+        `Your assignment post: #${selfRecord.spawnSeq ?? selfRecord.lastReadSeq ?? 0}.`,
+      ].join('\n')
+    }
+
     const activeMembers = state.members.filter(m => !m.killed)
     const head = headSeqOf(state)
     const selfReadSeq = selfRecord?.lastReadSeq ?? 0
@@ -1962,15 +2357,22 @@ export class SwarmService {
       ...(m.lastReadSeq !== undefined ? { lastReadSeq: m.lastReadSeq } : {}),
       ...(m.waitSince !== undefined ? { waitSince: m.waitSince } : {}),
       ...(m.wakeMode ? { wakeMode: m.wakeMode } : {}),
+      ...(m.isolated ? { isolated: true } : {}),
     }))
     const goalActive = this.coordinatorGuards.get(root.id)?.goalActive === true
     const stallWarning = this.computeStallWarning(state, liveMemberSummaries, goalActive)
 
     const rosterLines = activeMembers.map(m => {
       const liveState = this.computeMemberState(m)
-      const modelStr = m.model ? `${m.model.provider}/${m.model.model}` : 'default'
+      const live = this.ctx.agents.get(m.sessionId)
+      const currentModel = sanitizeModelRef(live?.model?.current()) ?? sanitizeModelRef(m.model) ?? this.modelRefOf(live)
+      const modelStr = currentModel ? formatModelRouteLabel(currentModel) : 'default'
       const wsInfo = m.workspaceMode === 'inherit' ? 'inherit' : `${m.workspaceMode}:${m.gitBranch ?? m.workspacePath}`
       const unreadCount = state.posts.filter(p => p.seq > (m.lastReadSeq ?? 0)).length
+      const flagParts: string[] = []
+      if (m.isolated) flagParts.push('isolated')
+      if (m.readOnly) flagParts.push('read-only')
+      const flagHint = flagParts.length > 0 ? `, ${flagParts.join(', ')}` : ''
       const parkHint = m.waitSince !== undefined && m.wakeMode && m.wakeMode !== 'working'
         ? `, parked=${m.wakeMode}@#${m.waitSince}`
         : ''
@@ -1983,7 +2385,7 @@ export class SwarmService {
         healthParts.push(`done@#${m.doneSeq}`)
       }
       const healthHint = healthParts.length > 0 ? `, ${healthParts.join(', ')}` : ''
-      return `- @${m.name} (${m.role}, ${liveState}, model=${modelStr}, workspace=${wsInfo}, unread=${unreadCount}${parkHint}${healthHint})`
+      return `- @${m.name} (${m.role}, ${liveState}, model=${modelStr}, workspace=${wsInfo}${flagHint}, unread=${unreadCount}${parkHint}${healthHint})`
     })
 
     const recentBoard = state.posts.slice(-8).map(p => {
@@ -2047,8 +2449,9 @@ export class SwarmService {
 
     const members: SwarmMemberView[] = state.members.map(member => {
       const live = this.ctx.agents.get(member.sessionId)
-      const currentModel = live?.model?.current() ?? member.model ?? this.modelRefOf(live)
+      const currentModel = sanitizeModelRef(live?.model?.current()) ?? sanitizeModelRef(member.model) ?? this.modelRefOf(live)
       const modelLabel = currentModel ? `${currentModel.provider}/${currentModel.model}` : 'default'
+      const reasoningEffort = currentModel?.reasoningEffort
       const lastReadSeq = member.lastReadSeq ?? 0
       const unread = member.killed ? 0 : state.posts.filter(p => p.seq > lastReadSeq).length
       const stats = postStats.get(member.name)
@@ -2064,6 +2467,9 @@ export class SwarmService {
         ...(member.gitBranch ? { gitBranch: member.gitBranch } : {}),
         ...(member.brief ? { brief: member.brief } : {}),
         ...(member.forkedFrom ? { forkedFrom: member.forkedFrom } : {}),
+        ...(member.isolated ? { isolated: true } : {}),
+        ...(member.readOnly ? { readOnly: true } : {}),
+        ...(member.spawnSeq !== undefined ? { spawnSeq: member.spawnSeq } : {}),
         createdAt: member.createdAt,
         ...(member.killedAt !== undefined ? { killedAt: member.killedAt } : {}),
         ...(member.lastReadSeq !== undefined ? { lastReadSeq: member.lastReadSeq } : {}),
@@ -2079,6 +2485,7 @@ export class SwarmService {
         ...(member.workspaceTransferred ? { workspaceTransferred: true } : {}),
         state: this.computeMemberState(member),
         modelLabel,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         unread,
         postCount: stats?.count ?? 0,
         ...(stats ? { lastPostSeq: stats.lastSeq } : {}),
@@ -2115,7 +2522,7 @@ export class SwarmService {
     stallWarning: string | undefined,
   ): string {
     const memberSig = members
-      .map(m => `${m.name}:${m.state}:${m.phase ?? ''}:${m.doneSeq ?? ''}:${m.failureCount ?? 0}:${m.lastError ?? ''}:${m.modelLabel}:${m.lastReadSeq ?? 0}:${m.waitSince ?? ''}:${m.wakeMode ?? ''}`)
+      .map(m => `${m.name}:${m.state}:${m.phase ?? ''}:${m.doneSeq ?? ''}:${m.failureCount ?? 0}:${m.lastError ?? ''}:${m.modelLabel}:${m.reasoningEffort ?? ''}:${m.isolated ? 'I' : ''}:${m.readOnly ? 'R' : ''}:${m.lastReadSeq ?? 0}:${m.waitSince ?? ''}:${m.wakeMode ?? ''}`)
       .join('|')
     const raw = `${state.active ? 1 : 0}|${this.store.isDurable ? 1 : 0}|${state.title}|${state.maxLiveWorkers}|${head}|${state.posts.length}|${stallWarning ?? ''}|${memberSig}`
     return createHash('sha256').update(raw).digest('hex').slice(0, 32)
@@ -2124,7 +2531,7 @@ export class SwarmService {
   /** Lightweight stall detector (cheap monitor equivalent without an extra LLM worker). */
   private computeStallWarning(
     state: SwarmStateSnapshot,
-    members: readonly Pick<SwarmMemberView, 'name' | 'role' | 'state' | 'phase' | 'lastReadSeq' | 'waitSince' | 'wakeMode'>[],
+    members: readonly Pick<SwarmMemberView, 'name' | 'role' | 'state' | 'phase' | 'lastReadSeq' | 'waitSince' | 'wakeMode' | 'isolated'>[],
     goalActive = false,
   ): string | undefined {
     if (!state.active) return undefined
@@ -2155,13 +2562,14 @@ export class SwarmService {
     if (!lastNonSystem) return undefined
 
     const activeNames = liveMembers.map(m => m.name)
+    const isolatedNames = new Set(liveMembers.filter(m => m.isolated).map(m => m.name))
     for (const member of liveMembers) {
       const lastRead = member.lastReadSeq ?? 0
       const unreadMention = [...state.posts].reverse().find(p =>
         p.seq > lastRead
         && p.author !== member.name
         && (p.kind === 'message' || p.kind === 'brief')
-        && resolveDispatchTargets(p.mentions, p.author, activeNames).includes(member.name),
+        && resolveDispatchTargets(p.mentions, p.author, activeNames, { excludeFromAll: isolatedNames }).includes(member.name),
       )
       if (unreadMention) {
         return `Possible stall: all members are idle, and @${member.name} has an unread mention in #${unreadMention.seq}.`
@@ -2179,16 +2587,20 @@ export class SwarmService {
     memberName: string,
     mentionsOnly: boolean,
     activeMemberNames: readonly string[],
+    isolatedNames?: ReadonlySet<string>,
   ): boolean {
     if (post.author === memberName) return false
     if (post.kind === 'kill' || post.kind === 'model-switch') return false
+    const dispatchOptions = isolatedNames && isolatedNames.size > 0
+      ? { excludeFromAll: isolatedNames }
+      : undefined
     if (post.kind === 'system') {
       // Allow explicit system failure alerts mentioning a member (e.g. @coordinator) to wake `swarm_wait`.
       return post.mentions.length > 0
-        && resolveDispatchTargets(post.mentions, post.author, activeMemberNames).includes(memberName)
+        && resolveDispatchTargets(post.mentions, post.author, activeMemberNames, dispatchOptions).includes(memberName)
     }
     if (!mentionsOnly) return true
-    return resolveDispatchTargets(post.mentions, post.author, activeMemberNames).includes(memberName)
+    return resolveDispatchTargets(post.mentions, post.author, activeMemberNames, dispatchOptions).includes(memberName)
   }
 
   private notifyWaiters(root: DshAgent, post: SwarmBoardPost): Set<string> {
@@ -2197,23 +2609,36 @@ export class SwarmService {
     if (!bucket || bucket.size === 0) return woken
 
     const state = this.stateOf(root.session)
-    const activeNames = state.members.filter(m => !m.killed).map(m => m.name)
+    const activeMembers = state.members.filter(m => !m.killed)
+    const activeNames = activeMembers.map(m => m.name)
+    const isolatedNames = new Set(activeMembers.filter(m => m.isolated).map(m => m.name))
     const head = Math.max(headSeqOf(state), post.seq)
 
     for (const waiter of [...bucket]) {
-      if (post.seq <= waiter.since) continue
-      if (!this.postMatchesWaiter(post, waiter.memberName, waiter.mentionsOnly, activeNames)) continue
+      const waiterMember = activeMembers.find(m => m.name === waiter.memberName)
+      const waiterIsolated = waiterMember?.isolated === true
+      const effectiveSince = waiterIsolated
+        ? Math.max(waiter.since, waiterMember?.spawnSeq ?? 0)
+        : waiter.since
+      if (post.seq <= effectiveSince) continue
+      const effectiveMentionsOnly = waiterIsolated ? true : waiter.mentionsOnly
+      if (!this.postMatchesWaiter(post, waiter.memberName, effectiveMentionsOnly, activeNames, isolatedNames)) continue
 
       waiter.cleanup()
       woken.add(waiter.memberName)
       this.recordMemberRead(root, waiter.memberName, head)
       this.recordMemberWait(root, waiter.memberName, 'working')
-      const posts = state.posts.filter(p => p.seq > waiter.since)
+      const posts = waiterIsolated
+        ? state.posts.filter(p =>
+            p.seq > effectiveSince
+            && this.postMatchesWaiter(p, waiter.memberName, true, activeNames, isolatedNames),
+          )
+        : state.posts.filter(p => p.seq > waiter.since)
       waiter.resolve({
         woken: true,
         immediate: false,
         head,
-        since: waiter.since,
+        since: effectiveSince,
         posts,
       })
     }
@@ -2380,6 +2805,18 @@ export class SwarmService {
     }
   }
 
+  private async applyReadOnlySandbox(childSessionId: string): Promise<void> {
+    const policy = this.ctx.get<DshSandboxPolicy>('sandboxPolicy')
+    if (!policy || typeof policy.setSandboxMode !== 'function') return
+    const childAgent = this.ctx.agents.get(childSessionId)
+    if (!childAgent) return
+    try {
+      await policy.setSandboxMode(childAgent.session, 'read-only')
+    } catch {
+      // Best-effort: tool guard still enforces read-only boundaries even if OS sandbox is unavailable.
+    }
+  }
+
   private cwdOf(agent: DshAgent): string {
     const wd = this.ctx.get<DshHostContext['workingDirectory']>('workingDirectory')
     return wd?.get(agent.session) ?? agent.session.header.cwd ?? process.cwd()
@@ -2387,52 +2824,136 @@ export class SwarmService {
 
   private modelRefOf(agent: DshAgent | undefined): SwarmModelRef | undefined {
     if (!agent) return undefined
-    const cur = agent.model?.current()
-    if (cur?.provider && cur.model) {
-      return {
-        provider: cur.provider,
-        model: cur.model,
-        ...(cur.reasoningEffort ? { reasoningEffort: cur.reasoningEffort } : {}),
-      }
-    }
+    const cur = sanitizeModelRef(agent.model?.current())
+    if (cur) return cur
     if (agent.options?.provider && agent.options.model) {
-      return {
+      return sanitizeModelRef({
         provider: agent.options.provider,
         model: agent.options.model,
-        ...(agent.options.reasoningEffort ? { reasoningEffort: agent.options.reasoningEffort } : {}),
-      }
+        ...(agent.options.reasoningEffort !== undefined ? { reasoningEffort: agent.options.reasoningEffort } : {}),
+      })
     }
     return undefined
   }
 
-  /** Resolve `provider/model`, raw model id, or display name against available models. */
-  private async resolveModelSpec(caller: DshAgent, raw: string): Promise<SwarmModelRef> {
-    const spec = raw.trim()
-    if (!spec) throw new Error('Model specifier must not be empty.')
+  /**
+   * Resolve model + reasoning effort selection cleanly:
+   *  - Explicit `model` changes provider/model; if `reasoningEffort` is omitted and the model changed,
+   *    we do NOT carry over an old effort that might be unsupported by the new model.
+   *  - Explicit `reasoningEffort` alone inherits `fallbackModel`'s provider/model and overrides only effort.
+   *  - `reasoningEffort: "default"` explicitly clears reasoningEffort to let the provider/model default apply.
+   *  - When the matched catalog model advertises `reasoningEfforts`, validate the requested level early
+   *    with a clear error listing the model's supported values.
+   */
+  private async resolveModelSelection(
+    caller: DshAgent,
+    options: {
+      readonly model?: string
+      readonly reasoningEffort?: string
+      readonly fallbackModel?: SwarmModelRef
+    },
+  ): Promise<{
+    readonly modelRef?: SwarmModelRef
+    readonly agentOptions?: {
+      readonly provider?: string
+      readonly model?: string
+      readonly reasoningEffort?: string
+    }
+  }> {
+    const rawModel = options.model?.trim()
+    const rawEffort = normalizeReasoningEffort(options.reasoningEffort)
+    const fallback = sanitizeModelRef(options.fallbackModel)
+
+    // Fast path: neither model nor reasoningEffort explicitly requested.
+    if (!rawModel && !rawEffort) {
+      return {
+        ...(fallback ? {
+          modelRef: fallback,
+          agentOptions: {
+            provider: fallback.provider,
+            model: fallback.model,
+            ...(fallback.reasoningEffort ? { reasoningEffort: fallback.reasoningEffort } : {}),
+          },
+        } : {}),
+      }
+    }
+
     const catalog = await this.listModels(caller, true)
-    const lower = spec.toLowerCase()
+    let resolvedBase: { readonly provider: string; readonly model: string } | undefined
+    let catalogEntry: SwarmModelOption | undefined
 
-    // 1. Exact `provider/model`
-    const byDisplay = catalog.find(m => m.display.toLowerCase() === lower)
-    if (byDisplay) return { provider: byDisplay.provider, model: byDisplay.id }
-
-    // 2. Exact model id or display name
-    const byId = catalog.find(m => m.id.toLowerCase() === lower || m.name.toLowerCase() === lower)
-    if (byId) return { provider: byId.provider, model: byId.id }
-
-    // 3. Explicit `provider/model` even if provider catalog didn't enumerate it
-    const slash = spec.indexOf('/')
-    if (slash > 0 && slash < spec.length - 1) {
-      return { provider: spec.slice(0, slash), model: spec.slice(slash + 1) }
+    if (rawModel) {
+      const lower = rawModel.toLowerCase()
+      catalogEntry = catalog.find(m => m.display.toLowerCase() === lower)
+        ?? catalog.find(m => m.id.toLowerCase() === lower || m.name.toLowerCase() === lower)
+      if (catalogEntry) {
+        resolvedBase = { provider: catalogEntry.provider, model: catalogEntry.id }
+      } else {
+        const slash = rawModel.indexOf('/')
+        if (slash > 0 && slash < rawModel.length - 1) {
+          resolvedBase = { provider: rawModel.slice(0, slash), model: rawModel.slice(slash + 1) }
+        } else {
+          const current = this.modelRefOf(caller) ?? fallback
+          if (current) {
+            resolvedBase = { provider: current.provider, model: rawModel }
+          } else {
+            throw new Error(`Unknown model "${rawModel}". Run \`swarm({ action: "models", all: true })\` to list available models.`)
+          }
+        }
+        const exactKey = `${resolvedBase.provider}/${resolvedBase.model}`.toLowerCase()
+        catalogEntry = catalog.find(m => m.display.toLowerCase() === exactKey)
+      }
+    } else if (fallback) {
+      resolvedBase = { provider: fallback.provider, model: fallback.model }
+      const exactKey = `${fallback.provider}/${fallback.model}`.toLowerCase()
+      catalogEntry = catalog.find(m => m.display.toLowerCase() === exactKey)
     }
 
-    // 4. Fallback: use caller's current provider + raw model string
-    const current = this.modelRefOf(caller)
-    if (current) {
-      return { provider: current.provider, model: spec }
+    let effectiveEffort: string | undefined
+    if (rawEffort) {
+      if (isResetReasoningEffort(rawEffort)) {
+        effectiveEffort = undefined
+      } else if (catalogEntry?.reasoningEfforts !== undefined) {
+        if (catalogEntry.reasoningEfforts.length === 0) {
+          throw new Error(
+            `Model "${catalogEntry.display}" does not declare selectable reasoning efforts. `
+            + 'Omit `reasoning_effort` or pass `"default"`.',
+          )
+        }
+        const matched = catalogEntry.reasoningEfforts.find(e => e.toLowerCase() === rawEffort.toLowerCase())
+        if (!matched) {
+          throw new Error(
+            `Unsupported reasoning_effort "${rawEffort}" for model "${catalogEntry.display}". `
+            + `Supported levels: ${catalogEntry.reasoningEfforts.join(', ')} (or "default").`,
+          )
+        }
+        effectiveEffort = matched
+      } else {
+        effectiveEffort = rawEffort
+      }
+    } else if (resolvedBase && fallback && resolvedBase.provider === fallback.provider && resolvedBase.model === fallback.model) {
+      effectiveEffort = fallback.reasoningEffort
     }
 
-    throw new Error(`Unknown model "${spec}". Run \`swarm({ action: "models", all: true })\` to list available models.`)
+    if (resolvedBase) {
+      const modelRef: SwarmModelRef = {
+        provider: resolvedBase.provider,
+        model: resolvedBase.model,
+        ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+      }
+      return {
+        modelRef,
+        agentOptions: {
+          provider: modelRef.provider,
+          model: modelRef.model,
+          ...(modelRef.reasoningEffort ? { reasoningEffort: modelRef.reasoningEffort } : {}),
+        },
+      }
+    }
+
+    return effectiveEffort
+      ? { agentOptions: { reasoningEffort: effectiveEffort } }
+      : {}
   }
 
   private buildWorkerInitialPrompt(info: {
@@ -2444,6 +2965,8 @@ export class SwarmService {
     readonly gitBranch?: string
     readonly assignment: string
     readonly boardSeq: number
+    readonly isolated?: boolean
+    readonly readOnly?: boolean
     readonly coldForkContext?: {
       readonly sourceName: string
       readonly sourceState: 'killed' | 'stopped' | 'failed'
@@ -2455,10 +2978,15 @@ export class SwarmService {
     const doneExample = info.workspaceMode !== 'inherit'
       ? `\`swarm_post({ message: "@${info.spawnedBy} [done] <summary of changes, branch ${info.gitBranch ?? '<branch>'}, commit <hash>, and test output>" })\``
       : `\`swarm_post({ message: "@${info.spawnedBy} [done] <concise summary of findings/changes and verification output>" })\``
+    const modeFlags = [
+      ...(info.isolated ? ['isolated (blind / zero-context)'] : []),
+      ...(info.readOnly ? ['read-only (host-enforced)'] : []),
+    ]
     const lines = [
       `You are worker \`@${info.workerName}\` in Swarm "${info.title}".`,
       `Spawned by: \`@${info.spawnedBy}\`.`,
       `Workspace (${info.workspaceMode}): \`${info.workspacePath}\`${info.gitBranch ? ` (branch: \`${info.gitBranch}\`)` : ''}.`,
+      ...(modeFlags.length > 0 ? [`Mode: ${modeFlags.join(', ')}.`] : []),
       '',
       `### Assignment (Board #${info.boardSeq})`,
       info.assignment,
@@ -2466,12 +2994,20 @@ export class SwarmService {
       '### Execution & Reporting Rules',
       '- **Start executing immediately — do NOT post "starting / reading files" chatter**: do NOT call `swarm_post` or end your turn just to acknowledge the brief or announce a plan. Use your tools right away and keep working until your assigned task is complete and verified.',
       '- Stay strictly within your assigned scope; do not edit files owned by other workers.',
+      ...(info.readOnly
+        ? ['- **Read-only constraint (host-enforced)**: you must NOT write, edit, patch, or delete files or execute mutating shell commands. Use read/search tools and read-only verification commands only.']
+        : []),
+      ...(info.isolated
+        ? ['- **Isolated (blind) mode**: you have no visibility into prior conversation history, peer workers, or board history (`swarm_read` is disabled). Rely strictly on this assignment and the files/evidence you inspect directly.']
+        : []),
       ...(info.workspaceMode !== 'inherit'
         ? [`- Before reporting done, \`git add && git commit\` your changes in \`${info.workspacePath}\` (push to a remote only if explicitly asked).`]
         : []),
       `- Only call \`swarm_post\` when you have a real deliverable, peer handoff (\`@<peer>\`), or blocker (\`@${info.spawnedBy} ...\`). Put \`[done]\` right after the \`@mention\` (never at the end), e.g.: ${doneExample}`,
       '- ONLY after calling `swarm_post` with your final `[done]` report, peer handoff, or blocker, **stop calling tools and end your turn immediately** — do NOT call `swarm_wait`.',
-      `- Cite earlier posts by \`#seq\` (e.g. \`#${info.boardSeq}\`) and call \`swarm_read({ seqs: [...] })\` or \`swarm_read({ since: 0 })\` if you need earlier board history. Do not spawn sub-helpers unless your assignment requires it.`,
+      ...(info.isolated
+        ? ['- Do not spawn sub-helpers unless your assignment explicitly requires it.']
+        : [`- Cite earlier posts by \`#seq\` (e.g. \`#${info.boardSeq}\`) and call \`swarm_read({ seqs: [...] })\` or \`swarm_read({ since: 0 })\` if you need earlier board history. Do not spawn sub-helpers unless your assignment requires it.`]),
     ]
     if (info.coldForkContext) {
       const cf = info.coldForkContext
@@ -2772,15 +3308,19 @@ export class SwarmService {
         const curState = this.stateOf(agent.session)
         const curMember = curState.members.find(m => m.name === member.name && !m.killed)
         if (!curMember) return { curMember: undefined, lastRead: 0, unreadMentions: [] as SwarmBoardPost[] }
-        const lastRead = curMember.lastReadSeq ?? 0
+        const lastRead = curMember.isolated
+          ? Math.max(curMember.lastReadSeq ?? 0, curMember.spawnSeq ?? 0)
+          : (curMember.lastReadSeq ?? 0)
         const lastNudged = curMember.lastNudgedSeq ?? 0
-        const activeNames = curState.members.filter(m => !m.killed).map(m => m.name)
+        const curActive = curState.members.filter(m => !m.killed)
+        const activeNames = curActive.map(m => m.name)
+        const isolatedNames = new Set(curActive.filter(m => m.isolated).map(m => m.name))
         const unreadMentions = curState.posts.filter(p =>
           p.seq > lastRead
           && p.seq > lastNudged
           && p.author !== member.name
           && (p.kind === 'message' || p.kind === 'brief')
-          && resolveDispatchTargets(p.mentions, p.author, activeNames).includes(member.name),
+          && resolveDispatchTargets(p.mentions, p.author, activeNames, { excludeFromAll: isolatedNames }).includes(member.name),
         )
         return { curMember, lastRead, unreadMentions }
       }
@@ -2800,6 +3340,10 @@ export class SwarmService {
           })
           .join('\n')
 
+        const parkGuardAction = curMember.isolated
+          ? 'Reply via `swarm_post` if action is needed, then end your turn.'
+          : `Read full context with \`swarm_read({ since: ${lastRead} })\`, reply via \`swarm_post\` if action is needed, then end your turn.`
+
         try {
           await this.ctx.subagents.sendMessage(
             agent,
@@ -2808,7 +3352,7 @@ export class SwarmService {
               type: 'text',
               text: `[Swarm Park Guard] You ended your turn with unread board message(s) mentioning you: ${seqList}.\n\n`
                 + `${preview}\n\n`
-                + `Read full context with \`swarm_read({ since: ${lastRead} })\`, reply via \`swarm_post\` if action is needed, then end your turn.`,
+                + parkGuardAction,
             }],
             { signal: new AbortController().signal },
           )
@@ -2883,10 +3427,12 @@ export class SwarmService {
         const wokenByWait = this.notifyWaiters(agent, post)
 
         // Route @mentions in the mirrored reply to wake the target (e.g. coordinator or parent worker).
+        const isolatedNames = new Set(activeMembers.filter(m => m.isolated).map(m => m.name))
         const targets = resolveDispatchTargets(
           fallbackMention,
           member.name,
           activeMembers.map(m => m.name),
+          { excludeFromAll: isolatedNames },
         )
         const workerAgent = this.ctx.agents.get(member.sessionId) ?? agent
         for (const targetName of targets) {

@@ -12,7 +12,7 @@ function signatureOf(view: SwarmView): string {
   if (view.etag) return `e:${view.etag}:${view.posts.length}:${view.availableModels?.length ?? -1}`
   const last = view.posts[view.posts.length - 1]
   const members = view.members
-    .map(m => `${m.name}|${m.state}|${m.phase ?? ''}|${m.modelLabel}|${m.unread ?? ''}|${m.postCount ?? ''}|${m.gitBranch ?? ''}`)
+    .map(m => `${m.name}|${m.state}|${m.phase ?? ''}|${m.modelLabel}|${m.reasoningEffort ?? ''}|${m.isolated ? 1 : 0}|${m.readOnly ? 1 : 0}|${m.unread ?? ''}|${m.postCount ?? ''}|${m.gitBranch ?? ''}`)
     .join(',')
   return [
     view.active ? 1 : 0,

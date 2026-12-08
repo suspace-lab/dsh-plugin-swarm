@@ -185,8 +185,13 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
                 name: payload.name,
                 brief: payload.brief,
                 ...(payload.model ? { model: payload.model } : {}),
+                ...(typeof payload.reasoningEffort === 'string' && payload.reasoningEffort.trim()
+                  ? { reasoningEffort: payload.reasoningEffort.trim() }
+                  : {}),
                 ...(payload.workspace ? { workspace: payload.workspace } : {}),
                 ...(payload.fork ? { fork: payload.fork } : {}),
+                ...(typeof payload.isolated === 'boolean' ? { isolated: payload.isolated } : {}),
+                ...(typeof payload.readOnly === 'boolean' ? { readOnly: payload.readOnly } : {}),
                 ...(payload.n !== undefined ? { n: payload.n } : {}),
                 ...(payload.tasks ? { tasks: payload.tasks } : {}),
                 ...(payload.provider ? { provider: payload.provider } : {}),
@@ -194,12 +199,15 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
               return jsonResponse({ ok: true, data: view })
             }
             case 'model': {
-              if (typeof payload.model !== 'string') {
-                return jsonResponse({ ok: false, error: 'Missing `model`.' }, 400)
+              const hasModel = typeof payload.model === 'string' && payload.model.trim() !== ''
+              const hasEffort = typeof payload.reasoningEffort === 'string' && payload.reasoningEffort.trim() !== ''
+              if (!hasModel && !hasEffort) {
+                return jsonResponse({ ok: false, error: 'Missing `model` or `reasoningEffort`.' }, 400)
               }
               const { view } = await swarm.switchModel(root, {
                 ...(payload.name ? { name: payload.name } : {}),
-                model: payload.model,
+                ...(hasModel ? { model: payload.model!.trim() } : {}),
+                ...(hasEffort ? { reasoningEffort: payload.reasoningEffort!.trim() } : {}),
                 ...(payload.reason ? { reason: payload.reason } : {}),
               }, signal, true)
               return jsonResponse({ ok: true, data: view })
@@ -212,6 +220,9 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
                 name: payload.name,
                 ...(typeof payload.message === 'string' ? { message: payload.message } : {}),
                 ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
+                ...(typeof payload.reasoningEffort === 'string' && payload.reasoningEffort.trim()
+                  ? { reasoningEffort: payload.reasoningEffort.trim() }
+                  : {}),
               }, signal, true)
               return jsonResponse({ ok: true, data: view })
             }
@@ -224,7 +235,12 @@ export function registerSwarmRoutes(ctx: DshHostContext, swarm: SwarmService): v
                 ...(typeof payload.newName === 'string' ? { newName: payload.newName } : {}),
                 ...(typeof payload.brief === 'string' ? { brief: payload.brief } : {}),
                 ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
+                ...(typeof payload.reasoningEffort === 'string' && payload.reasoningEffort.trim()
+                  ? { reasoningEffort: payload.reasoningEffort.trim() }
+                  : {}),
                 ...(typeof payload.preserveWorkspace === 'boolean' ? { preserveWorkspace: payload.preserveWorkspace } : {}),
+                ...(typeof payload.isolated === 'boolean' ? { isolated: payload.isolated } : {}),
+                ...(typeof payload.readOnly === 'boolean' ? { readOnly: payload.readOnly } : {}),
                 ...(typeof payload.provider === 'string' ? { provider: payload.provider } : {}),
               }, signal, true)
               return jsonResponse({ ok: true, data: view })

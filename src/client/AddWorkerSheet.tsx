@@ -1,19 +1,23 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { SwarmModelOption, SwarmWorkspaceMode } from '../shared/types.ts'
-import { fallbackTranslate, type SwarmLocaleKey, type SwarmTranslate } from './locales.ts'
-import { Icon, workerNameError } from './ui.tsx'
+import { fallbackTranslate, formatEffortLabel, type SwarmLocaleKey, type SwarmTranslate } from './locales.ts'
+import { Icon, resolveEffortOptions, workerNameError } from './ui.tsx'
 
 export interface AddWorkerRequest {
   readonly name: string
   readonly brief: string
   readonly workspace: SwarmWorkspaceMode
   readonly model?: string
+  readonly reasoningEffort?: string
   readonly fork?: string
+  readonly isolated?: boolean
+  readonly readOnly?: boolean
   readonly n?: number
 }
 
 export interface AddWorkerSheetProps {
   readonly models: readonly SwarmModelOption[]
+  readonly defaultModelDisplay?: string
   readonly forkable: readonly string[]
   readonly remainingSlots: number
   readonly busy: boolean
@@ -21,6 +25,8 @@ export interface AddWorkerSheetProps {
   readonly onClose: () => void
   readonly t?: SwarmTranslate
 }
+
+const ISOLATED_CONTEXT_VALUE = '__isolated__'
 
 const WORKSPACES: ReadonlyArray<{
   readonly value: SwarmWorkspaceMode
@@ -33,16 +39,30 @@ const WORKSPACES: ReadonlyArray<{
 ]
 
 export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
-  const { models, forkable, remainingSlots, busy, onSubmit, onClose, t = fallbackTranslate } = props
+  const { models, defaultModelDisplay, forkable, remainingSlots, busy, onSubmit, onClose, t = fallbackTranslate } = props
   const [name, setName] = useState('')
   const [brief, setBrief] = useState('')
   const [workspace, setWorkspace] = useState<SwarmWorkspaceMode>('inherit')
   const [model, setModel] = useState('')
-  const [fork, setFork] = useState('')
+  const [reasoningEffort, setReasoningEffort] = useState('')
+  const [contextMode, setContextMode] = useState('')
+  const [readOnly, setReadOnly] = useState(false)
   const [copies, setCopies] = useState(1)
   const nameRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => { nameRef.current?.focus() }, [])
+
+  const effectiveModelDisplay = model || defaultModelDisplay
+  const effortOptions = useMemo(
+    () => resolveEffortOptions(effectiveModelDisplay, models),
+    [effectiveModelDisplay, models],
+  )
+
+  useEffect(() => {
+    if (reasoningEffort && !effortOptions.includes(reasoningEffort)) {
+      setReasoningEffort('')
+    }
+  }, [effortOptions, reasoningEffort])
 
   const nameErr = workerNameError(copies > 1 ? `${name}-${copies}` : name)
   const tooMany = copies > remainingSlots
@@ -50,12 +70,17 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
 
   const submit = async (): Promise<void> => {
     if (!valid || busy) return
+    const isolated = contextMode === ISOLATED_CONTEXT_VALUE
+    const forkTarget = !isolated && contextMode ? contextMode : undefined
     const ok = await onSubmit({
       name,
       brief: brief.trim(),
-      workspace,
+      workspace: readOnly ? 'inherit' : workspace,
       ...(model ? { model } : {}),
-      ...(fork ? { fork } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(forkTarget ? { fork: forkTarget } : {}),
+      ...(isolated ? { isolated: true } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
       ...(copies > 1 ? { n: copies } : {}),
     })
     if (ok) onClose()
@@ -126,6 +151,7 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
               type="button"
               role="radio"
               aria-checked={workspace === w.value}
+              disabled={readOnly && w.value !== 'inherit'}
               className="sw-segment"
               data-active={workspace === w.value ? 'true' : undefined}
               onClick={() => { setWorkspace(w.value) }}
@@ -145,13 +171,42 @@ export function AddWorkerSheet(props: AddWorkerSheetProps): React.ReactElement {
             {models.map(m => <option key={m.display} value={m.display}>{m.display}</option>)}
           </select>
         </label>
-        <label className="sw-field" style={{ flex: 1, minWidth: 0 }}>
-          <span className="sw-label">{t('add.context')}</span>
-          <select className="sw-input" value={fork} onChange={e => { setFork(e.target.value) }}>
-            <option value="">{t('add.contextFresh')}</option>
-            {forkable.map(n => <option key={n} value={n}>{t('add.contextFork', { name: n })}</option>)}
-          </select>
+        {effortOptions.length > 0 && (
+          <label className="sw-field" style={{ width: 108, flexShrink: 0 }}>
+            <span className="sw-label">{t('add.effort')}</span>
+            <select className="sw-input" value={reasoningEffort} onChange={e => { setReasoningEffort(e.target.value) }}>
+              <option value="">{t('add.effortDefault')}</option>
+              {effortOptions.map(level => (
+                <option key={level} value={level}>{formatEffortLabel(level, t)}</option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+
+      <label className="sw-field">
+        <span className="sw-label">{t('add.context')}</span>
+        <select className="sw-input" value={contextMode} onChange={e => { setContextMode(e.target.value) }}>
+          <option value="">{t('add.contextFresh')}</option>
+          <option value={ISOLATED_CONTEXT_VALUE}>{t('add.contextIsolated')}</option>
+          {forkable.map(n => <option key={n} value={n}>{t('add.contextFork', { name: n })}</option>)}
+        </select>
+      </label>
+
+      <div className="sw-field">
+        <label className="sw-check">
+          <input
+            type="checkbox"
+            checked={readOnly}
+            onChange={e => {
+              const checked = e.target.checked
+              setReadOnly(checked)
+              if (checked) setWorkspace('inherit')
+            }}
+          />
+          <span>{t('add.readOnly')}</span>
         </label>
+        <span className="sw-field-help">{t('add.readOnlyHint')}</span>
       </div>
 
       <label className="sw-field">

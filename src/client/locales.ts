@@ -66,6 +66,10 @@ export const en = {
   'time.now': 'now',
   'roster.members': 'Members',
   'roster.lead': 'lead',
+  'roster.isolated': 'blind',
+  'roster.isolatedTitle': 'Isolated (blind) mode — no peer roster or board history',
+  'roster.readOnly': 'ro',
+  'roster.readOnlyTitle': 'Read-only mode (host-enforced)',
   'roster.failed': 'failed',
   'roster.done': 'done',
   'roster.doneTitle': 'Reported [done] at #{seq}',
@@ -76,6 +80,10 @@ export const en = {
   'roster.modelWorking': 'Model can be switched once this member is idle',
   'roster.modelSwitch': 'Hot-switch model (keeps history)',
   'roster.modelFor': 'Model for @{name}',
+  'roster.effortWorking': 'Thinking effort can be switched once this member is idle',
+  'roster.effortSwitch': 'Hot-switch thinking effort',
+  'roster.effortFor': 'Thinking effort for @{name}',
+  'roster.effortTitle': 'Thinking effort: {effort}',
   'roster.resumeFailed': 'Resume @{name} in place ({detail})',
   'roster.resumeStopped': 'Resume stopped @{name} in place',
   'roster.stopTurn': 'Stop current turn',
@@ -108,9 +116,14 @@ export const en = {
   'add.wsBranchHint': 'Fully isolated local git clone',
   'add.model': 'Model',
   'add.modelDefault': 'Same as coordinator',
+  'add.effort': 'Thinking',
+  'add.effortDefault': 'Default',
   'add.context': 'Context',
   'add.contextFresh': 'Fresh',
+  'add.contextIsolated': 'Isolated (blind, zero board context)',
   'add.contextFork': 'Fork @{name}',
+  'add.readOnly': 'Read-only (host-enforced)',
+  'add.readOnlyHint': 'Blocks file writes and mutating shell commands; uses shared directory',
   'add.brief': 'Brief',
   'add.briefPublic': '(public)',
   'add.briefPlaceholder': 'What this worker owns and what “done” looks like…',
@@ -119,6 +132,15 @@ export const en = {
   'add.spawn': 'Spawn',
   'add.spawnMany': 'Spawn {count}',
   'add.spawning': 'Spawning…',
+  'effort.default': 'Default',
+  'effort.off': 'Off',
+  'effort.none': 'None',
+  'effort.minimal': 'Minimal',
+  'effort.low': 'Low',
+  'effort.medium': 'Medium',
+  'effort.high': 'High',
+  'effort.xhigh': 'Extra high',
+  'effort.max': 'Max',
 } as const
 
 export type SwarmLocaleKey = keyof typeof en
@@ -184,6 +206,10 @@ export const zh: Record<SwarmLocaleKey, string> = {
   'time.now': '刚刚',
   'roster.members': '成员',
   'roster.lead': '协调者',
+  'roster.isolated': '盲审',
+  'roster.isolatedTitle': '零上下文盲审隔离模式——不可见其他成员与历史看板',
+  'roster.readOnly': '只读',
+  'roster.readOnlyTitle': '只读模式（宿主强制约束）',
   'roster.failed': '失败',
   'roster.done': '完成',
   'roster.doneTitle': '已在 #{seq} 报告 [done]',
@@ -194,6 +220,10 @@ export const zh: Record<SwarmLocaleKey, string> = {
   'roster.modelWorking': '成员空闲后可热切换模型',
   'roster.modelSwitch': '热切换模型（保留上下文）',
   'roster.modelFor': '@{name} 的模型',
+  'roster.effortWorking': '成员空闲后可热切换思考强度',
+  'roster.effortSwitch': '热切换思考强度',
+  'roster.effortFor': '@{name} 的思考强度',
+  'roster.effortTitle': '思考强度：{effort}',
   'roster.resumeFailed': '原地恢复 @{name}（{detail}）',
   'roster.resumeStopped': '原地恢复已停止的 @{name}',
   'roster.stopTurn': '中断当前轮次',
@@ -226,9 +256,14 @@ export const zh: Record<SwarmLocaleKey, string> = {
   'add.wsBranchHint': '完全独立的本地 Git Clone',
   'add.model': '模型',
   'add.modelDefault': '与协调者一致',
+  'add.effort': '思考强度',
+  'add.effortDefault': '默认',
   'add.context': '上下文',
   'add.contextFresh': '全新会话',
+  'add.contextIsolated': '零上下文隔离（盲审，不可见历史看板）',
   'add.contextFork': '分叉自 @{name}',
+  'add.readOnly': '只读模式（宿主强制约束）',
+  'add.readOnlyHint': '禁止文件写入与修改类命令，仅允许复用共享目录',
   'add.brief': '任务说明',
   'add.briefPublic': '（公开）',
   'add.briefPlaceholder': '写明负责范围、禁止修改项与完成标准…',
@@ -237,6 +272,15 @@ export const zh: Record<SwarmLocaleKey, string> = {
   'add.spawn': '创建',
   'add.spawnMany': '创建 {count} 个',
   'add.spawning': '创建中…',
+  'effort.default': '默认',
+  'effort.off': '关闭',
+  'effort.none': '无',
+  'effort.minimal': '极简',
+  'effort.low': '低',
+  'effort.medium': '中',
+  'effort.high': '高',
+  'effort.xhigh': '超高',
+  'effort.max': '最大',
 }
 
 export type SwarmTranslate = (key: SwarmLocaleKey, params?: Record<string, string | number>) => string
@@ -249,3 +293,20 @@ export function interpolate(template: string, params?: Record<string, string | n
 }
 
 export const fallbackTranslate: SwarmTranslate = (key, params) => interpolate(en[key] ?? key, params)
+
+const EFFORT_KEYS: Readonly<Record<string, SwarmLocaleKey>> = {
+  default: 'effort.default',
+  off: 'effort.off',
+  none: 'effort.none',
+  minimal: 'effort.minimal',
+  low: 'effort.low',
+  medium: 'effort.medium',
+  high: 'effort.high',
+  xhigh: 'effort.xhigh',
+  max: 'effort.max',
+}
+
+export function formatEffortLabel(effort: string, t: SwarmTranslate): string {
+  const key = EFFORT_KEYS[effort.trim().toLowerCase()]
+  return key ? t(key) : effort
+}

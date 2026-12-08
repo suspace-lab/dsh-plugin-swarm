@@ -26,6 +26,10 @@ export interface SwarmModelOption {
   readonly name: string
   readonly description?: string
   readonly display: string
+  /** Advertised reasoning effort levels for this model, if declared by the provider. */
+  readonly reasoningEfforts?: readonly string[]
+  /** Provider-advertised default reasoning effort for this model, if any. */
+  readonly defaultReasoningEffort?: string
 }
 
 export interface SwarmMemberRecord {
@@ -77,6 +81,12 @@ export interface SwarmMemberRecord {
   readonly replacedBy?: string
   /** True when this worker's isolated workspace ownership was transferred to a replacement worker. */
   readonly workspaceTransferred?: boolean
+  /** True when this worker runs in isolated (blind / zero-context) mode with no access to prior board history or peer roster. */
+  readonly isolated?: boolean
+  /** True when this worker is restricted to read-only operations (host tool guard + read-only sandbox mode). */
+  readonly readOnly?: boolean
+  /** Board `#seq` of this worker's initial assignment brief. */
+  readonly spawnSeq?: number
 }
 
 export interface SwarmMemberView extends Omit<SwarmMemberRecord, 'killed'> {
@@ -84,6 +94,8 @@ export interface SwarmMemberView extends Omit<SwarmMemberRecord, 'killed'> {
   readonly state: SwarmMemberState
   /** Human-readable model label (`provider/model` or `default`). */
   readonly modelLabel: string
+  /** Active reasoning effort level, if explicitly configured on this member. */
+  readonly reasoningEffort?: string
   /** Count of unread posts after `lastReadSeq`. */
   readonly unread: number
   /** Total posts authored by this member. */
@@ -187,14 +199,31 @@ export type SwarmHttpActionRequest =
       readonly name: string
       readonly brief: string
       readonly model?: string
+      readonly reasoningEffort?: string
       readonly workspace?: SwarmWorkspaceMode
       readonly fork?: string
+      readonly isolated?: boolean
+      readonly readOnly?: boolean
       readonly n?: number
       readonly tasks?: readonly string[]
       readonly provider?: string
     }
-  | { readonly sessionId: string; readonly action: 'model'; readonly name?: string; readonly model: string; readonly reason?: string }
-  | { readonly sessionId: string; readonly action: 'resume'; readonly name: string; readonly message?: string; readonly model?: string }
+  | {
+      readonly sessionId: string
+      readonly action: 'model'
+      readonly name?: string
+      readonly model?: string
+      readonly reasoningEffort?: string
+      readonly reason?: string
+    }
+  | {
+      readonly sessionId: string
+      readonly action: 'resume'
+      readonly name: string
+      readonly message?: string
+      readonly model?: string
+      readonly reasoningEffort?: string
+    }
   | {
       readonly sessionId: string
       readonly action: 'replace'
@@ -202,6 +231,9 @@ export type SwarmHttpActionRequest =
       readonly newName?: string
       readonly brief?: string
       readonly model?: string
+      readonly reasoningEffort?: string
+      readonly isolated?: boolean
+      readonly readOnly?: boolean
       readonly preserveWorkspace?: boolean
       readonly provider?: string
     }
@@ -349,9 +381,21 @@ export interface DshToolRegistrationOptions {
   readonly when?: (context: { readonly agent?: DshAgent }) => boolean | Promise<boolean>
 }
 
+export interface DshLlmModelEntry {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly reasoning?: {
+    readonly efforts?: readonly string[]
+    readonly defaultEffort?: string
+  }
+  readonly reasoningEfforts?: readonly string[] | Readonly<Record<string, unknown>> | false
+  readonly defaultReasoningEffort?: string
+}
+
 export interface DshLlmRuntime {
   listProviders(): readonly { readonly id: string; readonly name: string }[]
-  listModels(provider: string): Promise<readonly { readonly id: string; readonly name: string; readonly description?: string }[]>
+  listModels(provider: string): Promise<readonly DshLlmModelEntry[]>
   isModelInCatalog?(provider: string, model: string): Promise<boolean>
 }
 
@@ -385,8 +429,19 @@ export interface DshLogger {
   error?(...args: unknown[]): void
 }
 
+export interface DshToolExecution {
+  readonly name: string
+  readonly agent?: DshAgent
+  readonly arguments?: unknown
+  readonly args?: unknown
+  readonly definition?: {
+    readonly kind?: string
+  }
+}
+
 export interface DshSandboxPolicy {
   registerWritableRoot?(session: DshSession, root: string): void
+  setSandboxMode?(session: DshSession, mode: 'read-only' | 'workspace-write' | 'danger-full-access'): void | Promise<void>
 }
 
 export interface DshHostContext {
@@ -400,6 +455,7 @@ export interface DshHostContext {
   readonly subagents: DshSubagentRuntime
   readonly tools: {
     register(tool: DshToolDefinition, options?: DshToolRegistrationOptions): () => void
+    guard?(guard: (execution: Readonly<DshToolExecution>) => string | undefined): () => void
   }
   readonly systemPrompt: {
     section(spec: {

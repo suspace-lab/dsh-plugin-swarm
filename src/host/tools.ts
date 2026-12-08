@@ -72,6 +72,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     brief: z.string().min(1).max(MAX_MESSAGE_CHARS).optional(),
     message: z.string().min(1).max(MAX_MESSAGE_CHARS).optional(),
     model: z.string().min(1).max(200).optional(),
+    reasoning_effort: z.string().min(1).max(64).optional(),
     workspace: swarm.enableWorkspaces
       ? z.enum(['inherit', 'share', 'branch']).optional()
       : z.enum(['inherit']).optional(),
@@ -79,6 +80,8 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     filter: z.enum(['done', 'failed', 'stopped']).optional(),
     force: z.boolean().optional(),
     fork: z.string().min(1).max(64).optional(),
+    isolated: z.boolean().optional(),
+    read_only: z.boolean().optional(),
     n: z.number().int().min(1).optional(),
     tasks: z.array(z.string().min(1).max(MAX_MESSAGE_CHARS)).min(1).optional(),
     provider: z.string().min(1).max(64).optional(),
@@ -156,6 +159,10 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           type: 'string',
           description: 'Optional model route (`provider/model`, model id, or display name) for add/model/resume/replace. Leave unset unless asked or recovering a model error.',
         },
+        reasoning_effort: {
+          type: 'string',
+          description: 'Optional thinking/reasoning effort level for add/model/resume/replace (e.g. "off", "minimal", "low", "medium", "high", "xhigh", "max", or "default" to reset to provider default). Check `action: "models"` for model-declared levels.',
+        },
         workspace: {
           type: 'string',
           enum: [...workspaceEnum],
@@ -178,7 +185,15 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         },
         fork: {
           type: 'string',
-          description: 'Optional existing member name (or "coordinator") to fork history from.',
+          description: 'Optional existing member name (or "coordinator") to fork history from. Cannot be combined with `isolated: true`.',
+        },
+        isolated: {
+          type: 'boolean',
+          description: 'For `add`/`replace`: run the worker in blind / zero-context isolated mode (no conversation history, no peer roster, no board history/`swarm_read`, skipped by `@all`; wake only via direct `@<name>`). Cannot be combined with `fork`.',
+        },
+        read_only: {
+          type: 'boolean',
+          description: 'For `add`/`replace`: enforce host-side read-only mode (tool guard blocks file writes and mutating shell commands + read-only sandbox when supported; requires `workspace: "inherit"`).',
         },
         n: {
           type: 'integer',
@@ -226,6 +241,31 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
         case 'status': {
           const root = swarm.rootOf(caller)
           const view = await swarm.getView(root)
+          if (swarm.isIsolated(caller)) {
+            const selfName = swarm.rosterNameOf(caller)
+            const self = view.members.find(m => m.name === selfName)
+            return JSON.stringify({
+              active: view.active,
+              title: view.title,
+              isolated: true,
+              ...(self
+                ? {
+                    self: {
+                      name: self.name,
+                      role: self.role,
+                      state: self.state,
+                      isolated: true,
+                      ...(self.readOnly ? { readOnly: true } : {}),
+                      model: self.modelLabel,
+                      ...(self.reasoningEffort ? { reasoningEffort: self.reasoningEffort } : {}),
+                      workspace: self.workspaceMode,
+                      workspacePath: self.workspacePath,
+                      ...(self.spawnedBy ? { spawnedBy: self.spawnedBy } : {}),
+                    },
+                  }
+                : {}),
+            }, null, 2)
+          }
           const selectedPosts = args.since !== undefined
             ? view.posts.filter(p => p.seq > args.since!).slice(0, 50)
             : view.posts.slice(-10)
@@ -256,6 +296,8 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
               name: m.name,
               role: m.role,
               state: m.state,
+              ...(m.isolated ? { isolated: true } : {}),
+              ...(m.readOnly ? { readOnly: true } : {}),
               ...(m.phase ? { phase: m.phase } : {}),
               ...(m.doneSeq !== undefined ? { doneSeq: m.doneSeq } : {}),
               ...(m.lastStopReason ? { lastStopReason: m.lastStopReason } : {}),
@@ -263,6 +305,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
               ...(m.failureCount ? { failureCount: m.failureCount } : {}),
               ...(m.replacedBy ? { replacedBy: m.replacedBy } : {}),
               model: m.modelLabel,
+              ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
               workspace: m.workspaceMode,
               ...(m.gitBranch ? { branch: m.gitBranch } : {}),
               workspacePath: m.workspacePath,
@@ -288,7 +331,17 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           const models = await swarm.listModels(caller, args.all === true)
           if (models.length === 0) return 'No models advertised by registered LLM providers.'
           return models
-            .map(m => `${m.display} — ${m.name}${m.description ? `: ${m.description}` : ''}`)
+            .map(m => {
+              const effortParts: string[] = []
+              if (m.reasoningEfforts && m.reasoningEfforts.length > 0) {
+                effortParts.push(`efforts: ${m.reasoningEfforts.join(', ')}`)
+              }
+              if (m.defaultReasoningEffort) {
+                effortParts.push(`default: ${m.defaultReasoningEffort}`)
+              }
+              const effortSuffix = effortParts.length > 0 ? ` [${effortParts.join('; ')}]` : ''
+              return `${m.display} — ${m.name}${effortSuffix}${m.description ? `: ${m.description}` : ''}`
+            })
             .join('\n')
         }
 
@@ -311,32 +364,50 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           if (args.n !== undefined && args.tasks !== undefined) {
             missing.push('n and tasks are mutually exclusive')
           }
+          if (args.isolated && args.fork?.trim()) {
+            missing.push('isolated and fork are mutually exclusive')
+          }
           if (missing.length > 0) throw new SwarmToolArgsError(missing)
           const { spawned, view } = await swarm.addWorkers(caller, {
             name: name!,
             brief: brief!,
             ...(args.model?.trim() ? { model: args.model.trim() } : {}),
+            ...(args.reasoning_effort?.trim() ? { reasoningEffort: args.reasoning_effort.trim() } : {}),
             ...(args.workspace ? { workspace: args.workspace as SwarmWorkspaceMode } : {}),
             ...(args.fork?.trim() ? { fork: args.fork.trim() } : {}),
+            ...(args.isolated !== undefined ? { isolated: args.isolated } : {}),
+            ...(args.read_only !== undefined ? { readOnly: args.read_only } : {}),
             ...(args.n !== undefined ? { n: args.n } : {}),
             ...(args.tasks ? { tasks: args.tasks } : {}),
             ...(args.provider?.trim() ? { provider: args.provider.trim() } : {}),
           }, exec.signal)
           const summary = spawned
-            .map(m => `- @${m.name} [${m.state}] model=${m.modelLabel} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} cwd=${m.workspacePath}`)
+            .map(m => {
+              const modeParts = [
+                ...(m.isolated ? ['isolated'] : []),
+                ...(m.readOnly ? ['read-only'] : []),
+              ]
+              const modeSuffix = modeParts.length > 0 ? ` (${modeParts.join(', ')})` : ''
+              return `- @${m.name} [${m.state}]${modeSuffix} model=${m.modelLabel}${m.reasoningEffort ? ` effort=${m.reasoningEffort}` : ''} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} cwd=${m.workspacePath}`
+            })
             .join('\n')
           return `Spawned ${spawned.length} worker(s) (${view.liveWorkers}/${view.maxLiveWorkers} live). Board head is now #${view.head} (pass since: ${view.head} to swarm_wait).\n${summary}`
         }
 
         case 'model': {
           const model = args.model?.trim()
-          if (!model) throw new SwarmToolArgsError(['model: required for action="model"'])
+          const reasoningEffort = args.reasoning_effort?.trim()
+          if (!model && !reasoningEffort) {
+            throw new SwarmToolArgsError(['model or reasoning_effort: at least one is required for action="model"'])
+          }
           const { member } = await swarm.switchModel(caller, {
             ...(args.name?.trim() ? { name: args.name.trim() } : {}),
-            model,
+            ...(model ? { model } : {}),
+            ...(reasoningEffort ? { reasoningEffort } : {}),
             ...(args.reason?.trim() ? { reason: args.reason.trim() } : {}),
           }, exec.signal)
-          return `Switched @${member.name} to model ${member.modelLabel} (conversation history preserved).`
+          const effortSuffix = member.reasoningEffort ? ` (effort=${member.reasoningEffort})` : ''
+          return `Switched @${member.name} to model ${member.modelLabel}${effortSuffix} (conversation history preserved).`
         }
 
         case 'resume': {
@@ -346,8 +417,10 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
             name,
             ...(args.message?.trim() ? { message: args.message.trim() } : {}),
             ...(args.model?.trim() ? { model: args.model.trim() } : {}),
+            ...(args.reasoning_effort?.trim() ? { reasoningEffort: args.reasoning_effort.trim() } : {}),
           }, exec.signal)
-          return `Resumed @${member.name} [${member.state}] in place (model=${member.modelLabel}, ${view.liveWorkers}/${view.maxLiveWorkers} live).`
+          const effortSuffix = member.reasoningEffort ? `, effort=${member.reasoningEffort}` : ''
+          return `Resumed @${member.name} [${member.state}] in place (model=${member.modelLabel}${effortSuffix}, ${view.liveWorkers}/${view.maxLiveWorkers} live).`
         }
 
         case 'replace': {
@@ -358,10 +431,19 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
             ...(args.new_name?.trim() ? { newName: args.new_name.trim() } : {}),
             ...(args.brief?.trim() ? { brief: args.brief.trim() } : {}),
             ...(args.model?.trim() ? { model: args.model.trim() } : {}),
+            ...(args.reasoning_effort?.trim() ? { reasoningEffort: args.reasoning_effort.trim() } : {}),
             ...(args.preserve_workspace !== undefined ? { preserveWorkspace: args.preserve_workspace } : {}),
+            ...(args.isolated !== undefined ? { isolated: args.isolated } : {}),
+            ...(args.read_only !== undefined ? { readOnly: args.read_only } : {}),
             ...(args.provider?.trim() ? { provider: args.provider.trim() } : {}),
           }, exec.signal)
-          return `Replaced @${replaced} with @${replacement.name} [${replacement.state}] model=${replacement.modelLabel} workspace=${replacement.workspaceMode}`
+          const effortSuffix = replacement.reasoningEffort ? ` effort=${replacement.reasoningEffort}` : ''
+          const modeParts = [
+            ...(replacement.isolated ? ['isolated'] : []),
+            ...(replacement.readOnly ? ['read-only'] : []),
+          ]
+          const modeSuffix = modeParts.length > 0 ? ` (${modeParts.join(', ')})` : ''
+          return `Replaced @${replaced} with @${replacement.name} [${replacement.state}]${modeSuffix} model=${replacement.modelLabel}${effortSuffix} workspace=${replacement.workspaceMode}`
             + `${transferredWorkspace ? ' (inherited isolated workspace)' : ''}`
             + ` (${view.liveWorkers}/${view.maxLiveWorkers} live, 0 net slots).`
         }
@@ -551,7 +633,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
       })
       const cappedPosts = result.posts.slice(-MAX_WAIT_RETURN_POSTS)
       let workingWorkers: string[] | undefined
-      if (result.timedOut) {
+      if (result.timedOut && !swarm.isIsolated(caller)) {
         const view = await swarm.getView(swarm.rootOf(caller))
         workingWorkers = view.members
           .filter(m => m.role === 'worker' && m.state === 'working')
@@ -560,7 +642,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
       return JSON.stringify({
         woken: result.woken,
         immediate: result.immediate,
-        ...(result.timedOut ? { timedOut: true, workingWorkers } : {}),
+        ...(result.timedOut ? { timedOut: true, ...(workingWorkers !== undefined ? { workingWorkers } : {}) } : {}),
         head: result.head,
         since: result.since,
         ...(result.posts.length > cappedPosts.length ? { omittedOlder: result.posts.length - cappedPosts.length } : {}),
@@ -580,10 +662,13 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
   const whenActive = {
     when: ({ agent }: { readonly agent?: DshAgent }) => Boolean(agent && swarm.isActive(agent)),
   }
+  const whenActiveNonIsolated = {
+    when: ({ agent }: { readonly agent?: DshAgent }) => Boolean(agent && swarm.isActive(agent) && !swarm.isIsolated(agent)),
+  }
 
   ctx.effect(() => ctx.tools.register(swarmTool), 'dsh-plugin-swarm: tool swarm')
   ctx.effect(() => ctx.tools.register(swarmPostTool, whenActive), 'dsh-plugin-swarm: tool swarm_post')
-  ctx.effect(() => ctx.tools.register(swarmReadTool, whenActive), 'dsh-plugin-swarm: tool swarm_read')
+  ctx.effect(() => ctx.tools.register(swarmReadTool, whenActiveNonIsolated), 'dsh-plugin-swarm: tool swarm_read')
   ctx.effect(() => ctx.tools.register(swarmWaitTool, whenActive), 'dsh-plugin-swarm: tool swarm_wait')
 
   const sectionOrder = typeof ctx.systemPrompt.getSectionOrder === 'function'

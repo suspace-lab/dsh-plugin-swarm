@@ -44,6 +44,7 @@ export const Icon = {
   Alert: (p: IconProps) => <Svg {...p}><path d="M8 2 14.5 13.5h-13z" /><path d="M8 6.5v3M8 11.6v.1" /></Svg>,
   Filter: (p: IconProps) => <Svg {...p}><path d="M2.5 3.5h11L9.2 8.6v3.9l-2.4 1V8.6z" /></Svg>,
   Edit: (p: IconProps) => <Svg {...p}><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 3 13l.6-2.8z" /></Svg>,
+  Bolt: (p: IconProps) => <Svg {...p}><path d="M9 1.8 3.5 9h4.2L7 14.2 12.5 7H8.3z" /></Svg>,
   Swarm: (p: IconProps) => (
     <Svg {...p}>
       <circle cx="8" cy="4" r="1.8" />
@@ -52,6 +53,29 @@ export const Icon = {
       <path d="M7 5.6 4.8 9.6M9 5.6l2.2 4M5.6 11.2h4.8" />
     </Svg>
   ),
+}
+
+export const DEFAULT_REASONING_EFFORTS: readonly string[] = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+
+export function resolveEffortOptions(
+  modelDisplay: string | undefined,
+  models: readonly { readonly display: string; readonly reasoningEfforts?: readonly string[] }[],
+): readonly string[] {
+  if (modelDisplay) {
+    const matched = models.find(m => m.display === modelDisplay)
+    if (matched?.reasoningEfforts !== undefined) {
+      return matched.reasoningEfforts
+    }
+  }
+  return DEFAULT_REASONING_EFFORTS
 }
 
 /* ----------------------------------------------------------------------------

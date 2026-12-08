@@ -45,6 +45,9 @@ const memberRecordSchema = z.object({
   doneSeq: z.number().int().positive().optional(),
   replacedBy: z.string().min(1).optional(),
   workspaceTransferred: z.boolean().optional(),
+  isolated: z.boolean().optional(),
+  readOnly: z.boolean().optional(),
+  spawnSeq: z.number().int().positive().optional(),
 })
 
 const boardPostSchema = z.object({

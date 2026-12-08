@@ -47,10 +47,13 @@ export function registerSwarmCommand(ctx: DshHostContext, swarm: SwarmService): 
           }
           const lines = view.members.map(m => {
             const flags: string[] = []
+            if (m.isolated) flags.push('isolated')
+            if (m.readOnly) flags.push('read-only')
             if (m.phase === 'failed') flags.push(`failed${m.lastError ? `: ${m.lastError.slice(0, 80)}` : ''}`)
             if (m.doneSeq !== undefined && m.state !== 'working') flags.push(`done@#${m.doneSeq}`)
             const flagStr = flags.length > 0 ? ` (${flags.join(', ')})` : ''
-            return `- @${m.name} (${m.role}) [${m.state}]${flagStr} model=${m.modelLabel} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} unread=${m.unread}`
+            const effortStr = m.reasoningEffort ? ` effort=${m.reasoningEffort}` : ''
+            return `- @${m.name} (${m.role}) [${m.state}]${flagStr} model=${m.modelLabel}${effortStr} workspace=${m.workspaceMode}${m.gitBranch ? ` (${m.gitBranch})` : ''} unread=${m.unread}`
           })
           const durableLine = view.durable === false ? '\nWarning: Storage domain unavailable — swarm state is in-memory only.' : ''
           const stallLine = view.stallWarning ? `\nWarning: ${view.stallWarning}` : ''

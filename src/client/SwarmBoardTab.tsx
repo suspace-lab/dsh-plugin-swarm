@@ -318,6 +318,17 @@ export function SwarmBoardTab({
       reason: 'Switched from Swarm Board UI',
     }))
   }, [runAction, sessionId])
+  const handleEffort = useCallback((member: SwarmMemberView, effort: string) => {
+    const current = member.reasoningEffort ?? member.model?.reasoningEffort ?? 'default'
+    if (!effort || effort === current) return
+    void runAction(member.name, () => postSwarmAction({
+      sessionId,
+      action: 'model',
+      name: member.name,
+      reasoningEffort: effort,
+      reason: 'Switched thinking effort from Swarm Board UI',
+    }))
+  }, [runAction, sessionId])
   const handleSend = useCallback(
     (content: string) => runAction('post', () => postSwarmAction({ sessionId, action: 'post', content })),
     [runAction, sessionId],
@@ -466,6 +477,7 @@ export function SwarmBoardTab({
         >
           <AddWorkerSheet
             models={models}
+            defaultModelDisplay={members.find(m => m.role === 'coordinator')?.modelLabel}
             forkable={members.map(m => m.name)}
             remainingSlots={remainingSlots}
             busy={pending.has('add')}
@@ -486,6 +498,7 @@ export function SwarmBoardTab({
         onFilter={handleFilter}
         onMention={handleMention}
         onModel={handleModel}
+        onEffort={handleEffort}
         onResume={handleResume}
         onKill={handleKill}
         onPruneDone={handlePruneDone}

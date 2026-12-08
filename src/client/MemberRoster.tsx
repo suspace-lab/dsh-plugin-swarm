@@ -1,7 +1,7 @@
 import React, { memo, useEffect, useState } from 'react'
 import type { SwarmMemberState, SwarmMemberView, SwarmModelOption } from '../shared/types.ts'
-import { fallbackTranslate, type SwarmLocaleKey, type SwarmTranslate } from './locales.ts'
-import { Avatar, Icon, cx } from './ui.tsx'
+import { fallbackTranslate, formatEffortLabel, type SwarmLocaleKey, type SwarmTranslate } from './locales.ts'
+import { Avatar, Icon, cx, resolveEffortOptions } from './ui.tsx'
 
 export interface MemberRosterProps {
   readonly members: readonly SwarmMemberView[]
@@ -13,6 +13,7 @@ export interface MemberRosterProps {
   readonly onFilter: (name: string | null) => void
   readonly onMention: (name: string) => void
   readonly onModel: (member: SwarmMemberView, model: string) => void
+  readonly onEffort: (member: SwarmMemberView, effort: string) => void
   readonly onResume: (name: string) => void
   readonly onKill: (name: string) => void
   readonly onPruneDone: () => void
@@ -47,6 +48,7 @@ interface RowProps {
   readonly onFilter: (name: string | null) => void
   readonly onMention: (name: string) => void
   readonly onModel: (member: SwarmMemberView, model: string) => void
+  readonly onEffort: (member: SwarmMemberView, effort: string) => void
   readonly onResume: (name: string) => void
   readonly onKill: (name: string) => void
   readonly onInterrupt: (name: string) => void
@@ -54,13 +56,15 @@ interface RowProps {
 }
 
 const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
-  const { member: m, models, selected, pending, onFilter, onMention, onModel, onResume, onKill, onInterrupt, t } = props
+  const { member: m, models, selected, pending, onFilter, onMention, onModel, onEffort, onResume, onKill, onInterrupt, t } = props
   const [confirmKill, setConfirmKill] = useState(false)
   const killed = m.state === 'killed'
   const failed = !killed && m.phase === 'failed'
   const done = !killed && !failed && m.doneSeq !== undefined && m.state !== 'working'
   const canResume = !killed && m.role === 'worker' && (m.state === 'stopped' || failed)
   const unread = typeof m.unread === 'number' ? m.unread : 0
+  const effort = m.reasoningEffort ?? m.model?.reasoningEffort
+  const effortOptions = resolveEffortOptions(m.modelLabel, models)
 
   useEffect(() => {
     if (!confirmKill) return
@@ -86,6 +90,16 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
           <div className="sw-member-line">
             <span className="sw-member-name">{m.name}</span>
             {m.role === 'coordinator' && <span className="sw-tag sw-tag-accent">{t('roster.lead')}</span>}
+            {m.isolated && (
+              <span className="sw-tag" title={t('roster.isolatedTitle')}>
+                {t('roster.isolated')}
+              </span>
+            )}
+            {m.readOnly && (
+              <span className="sw-tag" title={t('roster.readOnlyTitle')}>
+                {t('roster.readOnly')}
+              </span>
+            )}
             {failed && (
               <span className="sw-tag sw-tag-danger" title={m.lastError ?? m.lastStopReason ?? t('roster.failed')}>
                 {t('roster.failed')}
@@ -100,6 +114,11 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
           </div>
           <div className="sw-member-sub">
             <span className="sw-meta-item" title={m.modelLabel}><Icon.Cpu size={11} />{shortModel(m.modelLabel)}</span>
+            {effort && (
+              <span className="sw-meta-item" title={t('roster.effortTitle', { effort: formatEffortLabel(effort, t) })}>
+                <Icon.Bolt size={11} />{formatEffortLabel(effort, t)}
+              </span>
+            )}
             <span className="sw-meta-item" title={m.workspacePath ?? m.workspaceMode}><Icon.Branch size={11} />{workspaceLabel(m)}</span>
           </div>
         </div>
@@ -134,6 +153,26 @@ const MemberRow = memo(function MemberRow(props: RowProps): React.ReactElement {
               >
                 {!models.some(o => o.display === m.modelLabel) && <option value={m.modelLabel}>{m.modelLabel}</option>}
                 {models.map(o => <option key={o.display} value={o.display}>{o.display}</option>)}
+              </select>
+            </label>
+          )}
+          {effortOptions.length > 0 && (
+            <label
+              className={cx('sw-icon-btn sw-select-btn', m.state === 'working' && 'is-disabled')}
+              title={m.state === 'working' ? t('roster.effortWorking') : t('roster.effortSwitch')}
+            >
+              <Icon.Bolt />
+              <select
+                value={effort ?? 'default'}
+                disabled={pending || m.state === 'working'}
+                onChange={e => { onEffort(m, e.target.value) }}
+                aria-label={t('roster.effortFor', { name: m.name })}
+              >
+                <option value="default">{t('effort.default')}</option>
+                {effort && !effortOptions.includes(effort) && <option value={effort}>{formatEffortLabel(effort, t)}</option>}
+                {effortOptions.map(level => (
+                  <option key={level} value={level}>{formatEffortLabel(level, t)}</option>
+                ))}
               </select>
             </label>
           )}
@@ -229,6 +268,7 @@ export function MemberRoster(props: MemberRosterProps): React.ReactElement {
               onFilter={props.onFilter}
               onMention={props.onMention}
               onModel={props.onModel}
+              onEffort={props.onEffort}
               onResume={props.onResume}
               onKill={props.onKill}
               onInterrupt={props.onInterrupt}

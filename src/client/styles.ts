@@ -361,11 +361,25 @@ const CSS_TEXT = `
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }
-.sw-segment:hover { color: var(--sw-fg) !important; }
+.sw-segment:hover:not(:disabled) { color: var(--sw-fg) !important; }
+.sw-segment:disabled { opacity: .45; cursor: not-allowed; }
 .sw-segment[data-active="true"] {
   background: var(--sw-elev);
   color: var(--sw-fg) !important;
   box-shadow: 0 1px 2px rgba(0, 0, 0, .12), 0 0 0 1px var(--sw-border);
+}
+.sw-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--sw-fg);
+  cursor: pointer;
+  user-select: none;
+}
+.sw-check input {
+  margin: 0;
+  accent-color: var(--sw-accent);
 }
 
 /* ---------------- Avatars & status ---------------- */

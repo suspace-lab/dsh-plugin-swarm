@@ -15,6 +15,7 @@ import type {
   DshSession,
   DshSubagentActivation,
   DshToolDefinition,
+  DshToolExecution,
 } from '../src/shared/types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -56,7 +57,14 @@ function createMockHost(options: {
   let promptSectionInterpolate: boolean | undefined
   let promptContextFn: ((ctx: { agent?: DshAgent }) => string) | undefined
   let promptContextInterpolate: boolean | undefined
-  const activationSpecs: Array<{ maxDepth?: number }> = []
+  const activationSpecs: Array<{
+    readonly name?: string
+    readonly maxDepth?: number
+    readonly promptText?: string
+    readonly agentOptions?: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string }
+  }> = []
+  const toolGuards: Array<(execution: Readonly<DshToolExecution>) => string | undefined> = []
+  const sandboxModeCalls: Array<{ readonly sessionId: string; readonly mode: string }> = []
 
   // In-memory stand-in for `ctx.storageDomain` (records survive across `apply` calls).
   const domainRecords = new Map<string, unknown>()
@@ -85,8 +93,12 @@ function createMockHost(options: {
     } as DshSession & { append(type: string, data: unknown): void }
   }
 
-  function makeAgent(id: string, status: 'idle' | 'running' = 'idle', model = { provider: 'deepseek', model: 'deepseek-chat' }): DshAgent {
-    let currentModel = { ...model }
+  function makeAgent(
+    id: string,
+    status: 'idle' | 'running' = 'idle',
+    model: { provider: string; model: string; reasoningEffort?: string } = { provider: 'deepseek', model: 'deepseek-chat' },
+  ): DshAgent {
+    let currentModel: { provider: string; model: string; reasoningEffort?: string } = { ...model }
     const session = makeSession(id)
     const agent: DshAgent = {
       id,
@@ -119,11 +131,24 @@ function createMockHost(options: {
       rootOf: () => root,
       namesOf: agent => ({ self: agent.id === root.id ? 'lead' : agent.id }),
       async startActivation(spec): Promise<DshSubagentActivation> {
-        activationSpecs.push({ maxDepth: spec.maxDepth })
+        activationSpecs.push({
+          name: spec.name,
+          maxDepth: spec.maxDepth,
+          promptText: spec.prompt.map(b => b.text).join('\n'),
+          agentOptions: spec.agentOptions ? { ...spec.agentOptions } : undefined,
+        })
         const childId = `child-${++childCounter}-${spec.name ?? 'worker'}`
         const initialModel = spec.agentOptions?.provider && spec.agentOptions?.model
-          ? { provider: spec.agentOptions.provider, model: spec.agentOptions.model }
-          : { provider: 'deepseek', model: 'deepseek-chat' }
+          ? {
+              provider: spec.agentOptions.provider,
+              model: spec.agentOptions.model,
+              ...(spec.agentOptions.reasoningEffort ? { reasoningEffort: spec.agentOptions.reasoningEffort } : {}),
+            }
+          : {
+              provider: 'deepseek',
+              model: 'deepseek-chat',
+              ...(spec.agentOptions?.reasoningEffort ? { reasoningEffort: spec.agentOptions.reasoningEffort } : {}),
+            }
         makeAgent(childId, 'idle', initialModel)
         let resolveResult!: (res: { stopReason: string; diagnostic?: string }) => void
         let rejectResult!: (err: Error) => void
@@ -155,7 +180,7 @@ function createMockHost(options: {
         interrupted.push(targetId)
       },
       ...(options.supportSubagentSelectModel !== false ? {
-        async selectModel(childId: string, selection: { provider: string; model: string }) {
+        async selectModel(childId: string, selection: { provider: string; model: string; reasoningEffort?: string }) {
           agents.get(childId)?.model?.select(selection)
           return selection
         },
@@ -168,6 +193,13 @@ function createMockHost(options: {
         return () => {
           tools.delete(tool.name)
           toolWhens.delete(tool.name)
+        }
+      },
+      guard(fn) {
+        toolGuards.push(fn)
+        return () => {
+          const idx = toolGuards.indexOf(fn)
+          if (idx >= 0) toolGuards.splice(idx, 1)
         }
       },
     },
@@ -190,6 +222,11 @@ function createMockHost(options: {
     workingDirectory: {
       get: session => session.header.cwd ?? '/workspace',
     },
+    sandboxPolicy: {
+      setSandboxMode(session, mode) {
+        sandboxModeCalls.push({ sessionId: session.id, mode })
+      },
+    },
     llm: {
       listProviders: () => [
         { id: 'deepseek', name: 'DeepSeek' },
@@ -198,11 +235,20 @@ function createMockHost(options: {
       async listModels(provider) {
         if (provider === 'deepseek') {
           return [
-            { id: 'deepseek-chat', name: 'DeepSeek V4 Flash' },
-            { id: 'deepseek-reasoner', name: 'DeepSeek V4 Pro' },
+            {
+              id: 'deepseek-chat',
+              name: 'DeepSeek V4 Flash',
+              reasoning: { efforts: ['off', 'high', 'max'], defaultEffort: 'off' },
+            },
+            {
+              id: 'deepseek-reasoner',
+              name: 'DeepSeek V4 Pro',
+              reasoningEfforts: { off: null, high: 'high', max: 'max' },
+              defaultReasoningEffort: 'high',
+            },
           ]
         }
-        return [{ id: 'claude-sonnet', name: 'Claude Sonnet' }]
+        return [{ id: 'claude-sonnet', name: 'Claude Sonnet', reasoningEfforts: ['low', 'medium', 'high'] }]
       },
     },
     commands: {
@@ -270,6 +316,15 @@ function createMockHost(options: {
     agents,
     tools,
     toolWhens,
+    toolGuards,
+    runToolGuards: (execution: Readonly<DshToolExecution>): string | undefined => {
+      for (const guard of toolGuards) {
+        const denied = guard(execution)
+        if (denied) return denied
+      }
+      return undefined
+    },
+    sandboxModeCalls,
     commands,
     routes,
     sentMessages,
@@ -1271,5 +1326,345 @@ describe('SwarmService end-to-end integration', () => {
     host.emit('agent/status', { id: host.root.id, status: 'idle' })
     await new Promise(r => setTimeout(r, 30))
     expect(host.steered).toHaveLength(2)
+  })
+
+  it('supports per-worker reasoning_effort on add, models, model switch, resume, replace, and ETag invalidation', async () => {
+    const host = createMockHost({ supportPromptContext: true })
+    await apply(host.ctx)
+    const service = host.getService()!
+    const swarmTool = host.tools.get('swarm')!
+    const signal = new AbortController().signal
+
+    // 1. `models` advertises declared reasoning effort levels and defaults
+    const modelsText = await swarmTool.execute({ action: 'models', all: true }, { agent: host.root, signal }) as string
+    expect(modelsText).toContain('deepseek/deepseek-chat')
+    expect(modelsText).toContain('efforts: off, high, max')
+    expect(modelsText).toContain('anthropic/claude-sonnet')
+    expect(modelsText).toContain('efforts: low, medium, high')
+
+    // 2. `add` with `reasoning_effort` alone inherits caller's model and canonicalizes effort
+    const addRes = await swarmTool.execute(
+      { action: 'add', name: 'reviewer', brief: 'Deep review spec', reasoning_effort: 'MAX' },
+      { agent: host.root, signal },
+    ) as string
+    expect(addRes).toContain('effort=max')
+    expect(host.activationSpecs[0]!.agentOptions).toEqual({
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      reasoningEffort: 'max',
+    })
+
+    // 3. Rejects unsupported reasoning_effort against model-declared efforts early
+    await expect(
+      swarmTool.execute(
+        { action: 'add', name: 'bad-effort', brief: 'Quick check', reasoning_effort: 'low' },
+        { agent: host.root, signal },
+      ),
+    ).rejects.toThrow(/Unsupported reasoning_effort "low".*off, high, max/)
+
+    // 4. Switching to a different model without specifying effort does NOT leak incompatible parent effort
+    host.root.model!.select({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' })
+    await swarmTool.execute(
+      { action: 'add', name: 'claude-dev', brief: 'Implement parser', model: 'anthropic/claude-sonnet' },
+      { agent: host.root, signal },
+    )
+    expect(host.activationSpecs[1]!.agentOptions).toEqual({
+      provider: 'anthropic',
+      model: 'claude-sonnet',
+    })
+
+    // 5. Status JSON & dynamic prompt context expose reasoningEffort
+    const statusJson = JSON.parse(
+      await swarmTool.execute({ action: 'status' }, { agent: host.root, signal }) as string,
+    ) as { members: Array<{ name: string; model: string; reasoningEffort?: string }> }
+    const reviewerStatus = statusJson.members.find(m => m.name === 'reviewer')!
+    expect(reviewerStatus.model).toBe('deepseek/deepseek-chat')
+    expect(reviewerStatus.reasoningEffort).toBe('max')
+    expect(host.getPromptContext(host.root)).toContain('model=deepseek/deepseek-chat (effort=max)')
+
+    // 6. Hot-switching ONLY reasoning_effort preserves model, updates ETag, and supports reset via "default"
+    const viewBefore = await service.getView(host.root)
+    const switchOnlyEffort = await swarmTool.execute(
+      { action: 'model', name: 'reviewer', reasoning_effort: 'high', reason: 'Lower latency for pass 2' },
+      { agent: host.root, signal },
+    ) as string
+    expect(switchOnlyEffort).toContain('deepseek/deepseek-chat')
+    expect(switchOnlyEffort).toContain('effort=high')
+    const viewAfterHigh = await service.getView(host.root)
+    expect(viewAfterHigh.etag).not.toBe(viewBefore.etag)
+    expect(viewAfterHigh.members.find(m => m.name === 'reviewer')!.reasoningEffort).toBe('high')
+
+    await swarmTool.execute(
+      { action: 'model', name: 'reviewer', reasoning_effort: 'default' },
+      { agent: host.root, signal },
+    )
+    const viewAfterReset = await service.getView(host.root)
+    expect(viewAfterReset.etag).not.toBe(viewAfterHigh.etag)
+    expect(viewAfterReset.members.find(m => m.name === 'reviewer')!.reasoningEffort).toBeUndefined()
+
+    // 7. `resume` and `replace` support reasoning_effort
+    const resumeRes = await swarmTool.execute(
+      { action: 'resume', name: 'reviewer', reasoning_effort: 'high', message: 'Check edge cases' },
+      { agent: host.root, signal },
+    ) as string
+    expect(resumeRes).toContain('effort=high')
+
+    const replaceRes = await swarmTool.execute(
+      { action: 'replace', name: 'reviewer', new_name: 'reviewer-2', reasoning_effort: 'max' },
+      { agent: host.root, signal },
+    ) as string
+    expect(replaceRes).toContain('effort=max')
+    expect(host.activationSpecs[2]!.agentOptions).toEqual({
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      reasoningEffort: 'max',
+    })
+
+    // 8. Empty string reasoningEffort from provider does not break schema validation
+    host.root.model!.select({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: '' })
+    await swarmTool.execute(
+      { action: 'add', name: 'clean-worker', brief: 'Handle empty effort safely' },
+      { agent: host.root, signal },
+    )
+    const viewClean = await service.getView(host.root)
+    expect(viewClean.members.find(m => m.name === 'clean-worker')!.reasoningEffort).toBeUndefined()
+  })
+
+  it('enforces isolated (blind / zero-context) mode: hides board history, peer roster, @all broadcasts, and prevents privilege downgrade', async () => {
+    const host = createMockHost({ supportPromptContext: true })
+    await apply(host.ctx, { maxLiveWorkers: 6 })
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const readTool = host.tools.get('swarm_read')!
+    const waitTool = host.tools.get('swarm_wait')!
+    const service = host.getService()!
+    const signal = new AbortController().signal
+
+    // Seed normal worker + prior sensitive board messages before spawning the isolated worker.
+    await swarmTool.execute(
+      { action: 'add', name: 'author', brief: 'Implement auth parser (SECRET_PRIOR_BRIEF)' },
+      { agent: host.root, signal },
+    )
+    await postTool.execute(
+      { message: '@author Prior board discussion: SECRET_BOARD_CONTEXT' },
+      { agent: host.root, signal },
+    )
+
+    // Cannot combine `isolated: true` with `fork`.
+    await expect(
+      swarmTool.execute(
+        { action: 'add', name: 'bad-iso', brief: 'Invalid combo', isolated: true, fork: 'author' },
+        { agent: host.root, signal },
+      ),
+    ).rejects.toThrow(/isolated and fork|Cannot combine `isolated: true` with `fork`/i)
+
+    // Spawn an isolated blind reviewer.
+    const addOut = await swarmTool.execute(
+      { action: 'add', name: 'blind-rev', brief: 'Independently audit src/auth.ts', isolated: true },
+      { agent: host.root, signal },
+    )
+    expect(String(addOut)).toContain('(isolated)')
+
+    const view = await service.getView(host.root)
+    const authorRec = view.members.find(m => m.name === 'author')!
+    const blindRec = view.members.find(m => m.name === 'blind-rev')!
+    expect(blindRec.isolated).toBe(true)
+    expect(blindRec.spawnSeq).toBeGreaterThan(0)
+
+    const authorAgent = host.agents.get(authorRec.sessionId)!
+    const blindAgent = host.agents.get(blindRec.sessionId)!
+
+    // 1. `swarm_read` is hidden via `when`, rejected on direct call, and blocked by monotonic tool guard.
+    const readWhen = host.toolWhens.get('swarm_read')!
+    expect(await readWhen({ agent: authorAgent })).toBe(true)
+    expect(await readWhen({ agent: blindAgent })).toBe(false)
+    await expect(readTool.execute({ since: 0 }, { agent: blindAgent, signal })).rejects.toThrow(/Permission denied|isolated/i)
+    expect(host.runToolGuards({ name: 'swarm_read', agent: blindAgent, arguments: { since: 0 } })).toMatch(/isolated/i)
+
+    // 2. Dynamic prompt context & static prompt section leak ZERO peer names or board history to isolated worker.
+    const blindPromptSection = host.getPrompt(blindAgent)
+    const blindPromptCtx = host.getPromptContext(blindAgent)
+    expect(blindPromptSection).toContain('Isolated (blind) mode')
+    expect(blindPromptSection).not.toContain('swarm_read({')
+    expect(blindPromptCtx).toContain('Mode: isolated')
+    expect(blindPromptCtx).not.toContain('Swarm Roster')
+    expect(blindPromptCtx).not.toContain('Recent Board Activity')
+    expect(blindPromptCtx).not.toContain('SECRET_BOARD_CONTEXT')
+    expect(blindPromptCtx).not.toContain('@author')
+
+    // Meanwhile coordinator sees `isolated` tag on @blind-rev.
+    const coordPromptCtx = host.getPromptContext(host.root)
+    expect(coordPromptCtx).toContain('@blind-rev')
+    expect(coordPromptCtx).toContain('isolated')
+
+    // 3. `swarm({ action: "status" })` returns ONLY self info for isolated worker (no peer members or recentPosts).
+    const blindStatus = JSON.parse(String(await swarmTool.execute({ action: 'status' }, { agent: blindAgent, signal })))
+    expect(blindStatus.isolated).toBe(true)
+    expect(blindStatus.self.name).toBe('blind-rev')
+    expect(blindStatus.members).toBeUndefined()
+    expect(blindStatus.recentPosts).toBeUndefined()
+
+    // 4. `@all` broadcast wakes normal workers ONLY and skips isolated workers.
+    host.sentMessages.length = 0
+    await postTool.execute({ message: '@all Global announcement: SECRET_ALL_BROADCAST' }, { agent: host.root, signal })
+    expect(host.sentMessages.map(m => m.targetId)).toContain(authorRec.sessionId)
+    expect(host.sentMessages.map(m => m.targetId)).not.toContain(blindRec.sessionId)
+
+    // 5. `swarm_wait` by isolated worker ignores prior posts and `@all`, and wakes ONLY on direct `@blind-rev`.
+    const waitPromise = waitTool.execute(
+      { since: 0, mentions_only: false, timeout_ms: 5000 },
+      { agent: blindAgent, signal },
+    )
+    // Post an unrelated message to @author — must NOT wake @blind-rev.
+    await postTool.execute({ message: '@author Unrelated update SECRET_INTERVENING' }, { agent: host.root, signal })
+    // Direct mention wakes @blind-rev and returns ONLY the direct mention post.
+    await postTool.execute({ message: '@blind-rev Please check edge case #2' }, { agent: host.root, signal })
+    const waitResult = JSON.parse(String(await waitPromise))
+    expect(waitResult.woken).toBe(true)
+    expect(waitResult.messages).toHaveLength(1)
+    expect(waitResult.messages[0].content).toContain('Please check edge case #2')
+    expect(JSON.stringify(waitResult)).not.toContain('SECRET_BOARD_CONTEXT')
+    expect(JSON.stringify(waitResult)).not.toContain('SECRET_INTERVENING')
+
+    // 6. Privilege inheritance: isolated worker cannot spawn non-isolated helper; helpers inherit `isolated: true`.
+    await expect(
+      swarmTool.execute(
+        { action: 'add', name: 'leak-helper', brief: 'Try to escape isolation', isolated: false },
+        { agent: blindAgent, signal },
+      ),
+    ).rejects.toThrow(/Permission denied|non-isolated/i)
+
+    await swarmTool.execute(
+      { action: 'add', name: 'iso-helper', brief: 'Sub-audit helper' },
+      { agent: blindAgent, signal },
+    )
+    const afterHelper = await service.getView(host.root)
+    expect(afterHelper.members.find(m => m.name === 'iso-helper')!.isolated).toBe(true)
+
+    // 7. `replace` of an isolated worker preserves `isolated: true` and attaches ZERO `coldForkContext`.
+    await swarmTool.execute(
+      { action: 'replace', name: 'blind-rev', new_name: 'blind-rev-2', brief: 'Fresh blind audit' },
+      { agent: host.root, signal },
+    )
+    const replaceSpec = host.activationSpecs.find(s => s.name === 'blind-rev-2')!
+    expect(replaceSpec.promptText).not.toContain('Handover Context')
+    expect(replaceSpec.promptText).not.toContain('SECRET_BOARD_CONTEXT')
+    const afterReplace = await service.getView(host.root)
+    const replacedRec = afterReplace.members.find(m => m.name === 'blind-rev-2')!
+    expect(replacedRec.isolated).toBe(true)
+    expect(replacedRec.forkedFrom).toBeUndefined()
+  })
+
+  it('enforces host-side read_only mode via workspace guard, OS sandbox mode, monotonic tool guard, and privilege inheritance', async () => {
+    const repoDir = await initTempGitRepo()
+    try {
+      const host = createMockHost({ cwd: repoDir, supportPromptContext: true })
+      await apply(host.ctx, { maxLiveWorkers: 6, enableWorkspaces: true })
+      const swarmTool = host.tools.get('swarm')!
+      const service = host.getService()!
+      const signal = new AbortController().signal
+
+      // Rejects `read_only: true` with `workspace: "share"` or `"branch"`.
+      await expect(
+        swarmTool.execute(
+          { action: 'add', name: 'bad-ro', brief: 'Verify only', workspace: 'share', read_only: true },
+          { agent: host.root, signal },
+        ),
+      ).rejects.toThrow(/workspace: "inherit"/i)
+
+      // Spawn a read-only verifier and a normal writable author.
+      const addRoOut = await swarmTool.execute(
+        { action: 'add', name: 'ro-verifier', brief: 'Verify test suite and diffs', read_only: true },
+        { agent: host.root, signal },
+      )
+      expect(String(addRoOut)).toContain('(read-only)')
+
+      await swarmTool.execute(
+        { action: 'add', name: 'writer', brief: 'Implement feature', workspace: 'share' },
+        { agent: host.root, signal },
+      )
+
+      const view = await service.getView(host.root)
+      const roRec = view.members.find(m => m.name === 'ro-verifier')!
+      const writerRec = view.members.find(m => m.name === 'writer')!
+      expect(roRec.readOnly).toBe(true)
+      expect(roRec.workspaceMode).toBe('inherit')
+      expect(writerRec.readOnly).toBeUndefined()
+
+      // 1. OS sandbox policy `setSandboxMode(session, 'read-only')` called on spawn and re-applied on `subagent/start`.
+      expect(host.sandboxModeCalls).toContainEqual({ sessionId: roRec.sessionId, mode: 'read-only' })
+      expect(host.sandboxModeCalls.some(c => c.sessionId === writerRec.sessionId)).toBe(false)
+      const beforeStartCount = host.sandboxModeCalls.filter(c => c.sessionId === roRec.sessionId).length
+      host.emit('subagent/start', { id: roRec.sessionId })
+      const afterStartCount = host.sandboxModeCalls.filter(c => c.sessionId === roRec.sessionId).length
+      expect(afterStartCount).toBe(beforeStartCount + 1)
+
+      const roAgent = host.agents.get(roRec.sessionId)!
+      const writerAgent = host.agents.get(writerRec.sessionId)!
+
+      // 2. Monotonic tool guard blocks mutating file tools & edit-kind tools for read-only worker.
+      expect(host.runToolGuards({ name: 'write', agent: roAgent, arguments: { path: 'a.ts', content: 'x' } })).toMatch(/read-only/i)
+      expect(host.runToolGuards({ name: 'edit', agent: roAgent, arguments: { path: 'a.ts' } })).toMatch(/read-only/i)
+      expect(host.runToolGuards({ name: 'apply_patch', agent: roAgent, arguments: {} })).toMatch(/read-only/i)
+      expect(host.runToolGuards({ name: 'delete_file', agent: roAgent, arguments: { path: 'a.ts' } })).toMatch(/read-only/i)
+      expect(host.runToolGuards({ name: 'custom_codegen', agent: roAgent, definition: { kind: 'edit' } })).toMatch(/read-only/i)
+
+      // 3. Monotonic tool guard blocks mutating shell commands while allowing read-only inspection/test commands.
+      expect(host.runToolGuards({ name: 'bash', agent: roAgent, arguments: { command: 'git commit -m "sneaky"' } })).toMatch(/mutating shell command/i)
+      expect(host.runToolGuards({ name: 'bash', agent: roAgent, arguments: { command: 'rm -rf dist' } })).toMatch(/mutating shell command/i)
+      expect(host.runToolGuards({ name: 'bash', agent: roAgent, arguments: { command: "sed -i 's/foo/bar/g' src/a.ts" } })).toMatch(/mutating shell command/i)
+      expect(host.runToolGuards({ name: 'bash', agent: roAgent, arguments: { command: 'echo oops > README.md' } })).toMatch(/mutating shell command/i)
+      expect(host.runToolGuards({ name: 'shell', agent: roAgent, arguments: { cmd: 'npm install left-pad' } })).toMatch(/mutating shell command/i)
+
+      // Allowed read-only tools & shell commands.
+      expect(host.runToolGuards({ name: 'read', agent: roAgent, arguments: { path: 'README.md' } })).toBeUndefined()
+      expect(host.runToolGuards({ name: 'grep', agent: roAgent, arguments: { pattern: 'test' } })).toBeUndefined()
+      expect(host.runToolGuards({ name: 'swarm_post', agent: roAgent, arguments: { message: '@coordinator [done] Verified.' } })).toBeUndefined()
+      expect(host.runToolGuards({ name: 'bash', agent: roAgent, arguments: { command: 'git diff HEAD~1 && git status' } })).toBeUndefined()
+      expect(host.runToolGuards({ name: 'bash', agent: roAgent, arguments: { command: 'rg "rm -rf" src/ 2>&1' } })).toBeUndefined()
+      expect(host.runToolGuards({ name: 'bash', agent: roAgent, arguments: { command: 'pnpm test 2>&1' } })).toBeUndefined()
+
+      // Writable worker is NOT blocked.
+      expect(host.runToolGuards({ name: 'write', agent: writerAgent, arguments: { path: 'a.ts' } })).toBeUndefined()
+      expect(host.runToolGuards({ name: 'bash', agent: writerAgent, arguments: { command: 'git commit -m "ok"' } })).toBeUndefined()
+
+      // 4. Privilege inheritance: read-only worker cannot spawn writable helper; helpers inherit `readOnly: true`.
+      await expect(
+        swarmTool.execute(
+          { action: 'add', name: 'escape-writer', brief: 'Try to write', read_only: false },
+          { agent: roAgent, signal },
+        ),
+      ).rejects.toThrow(/Permission denied|writable/i)
+
+      await swarmTool.execute(
+        { action: 'add', name: 'ro-helper', brief: 'Inspect tests' },
+        { agent: roAgent, signal },
+      )
+      const afterHelper = await service.getView(host.root)
+      expect(afterHelper.members.find(m => m.name === 'ro-helper')!.readOnly).toBe(true)
+
+      // 5. `replace` with `read_only: true` on a `share` worker rejects explicit `preserve_workspace: true`,
+      //    and replacing a read-only worker preserves `readOnly: true` & `workspace: "inherit"`.
+      await expect(
+        swarmTool.execute(
+          { action: 'replace', name: 'writer', read_only: true, preserve_workspace: true },
+          { agent: host.root, signal },
+        ),
+      ).rejects.toThrow(/preserve_workspace/i)
+
+      await swarmTool.execute(
+        { action: 'replace', name: 'ro-verifier', new_name: 'ro-verifier-2' },
+        { agent: host.root, signal },
+      )
+      const afterReplace = await service.getView(host.root)
+      const ro2 = afterReplace.members.find(m => m.name === 'ro-verifier-2')!
+      expect(ro2.readOnly).toBe(true)
+      expect(ro2.workspaceMode).toBe('inherit')
+
+      // Cleanup worktree cleanly.
+      await swarmTool.execute({ action: 'kill', name: 'writer', force: true }, { agent: host.root, signal })
+    } finally {
+      await rm(repoDir, { recursive: true, force: true })
+    }
   })
 })

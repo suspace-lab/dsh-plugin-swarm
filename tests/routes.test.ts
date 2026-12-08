@@ -162,4 +162,107 @@ describe('registerSwarmRoutes', () => {
     }))
     expect(persistErr.status).toBe(500)
   })
+
+  it('forwards reasoningEffort on add/model/resume/replace and allows effort-only model switches', async () => {
+    const { routes, swarm } = setupRoutes()
+    const actionRoute = routes.get(SWARM_ACTION_PATH)!.fetch
+
+    const addRes = await actionRoute(new Request('http://local/api/swarm.action', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'sess-1', action: 'add', name: 'rev', brief: 'Review', reasoningEffort: 'high' }),
+    }))
+    expect(addRes.status).toBe(200)
+    expect(swarm.addWorkers).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ name: 'rev', brief: 'Review', reasoningEffort: 'high' }),
+      expect.anything(),
+      true,
+    )
+
+    // Effort-only model switch (no `model` required)
+    const effortRes = await actionRoute(new Request('http://local/api/swarm.action', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'sess-1', action: 'model', name: 'rev', reasoningEffort: 'max' }),
+    }))
+    expect(effortRes.status).toBe(200)
+    expect(swarm.switchModel).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ name: 'rev', reasoningEffort: 'max' }),
+      expect.anything(),
+      true,
+    )
+
+    // Model switch with neither model nor reasoningEffort -> 400
+    const badModelRes = await actionRoute(new Request('http://local/api/swarm.action', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'sess-1', action: 'model', name: 'rev' }),
+    }))
+    expect(badModelRes.status).toBe(400)
+
+    const resumeRes = await actionRoute(new Request('http://local/api/swarm.action', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'sess-1', action: 'resume', name: 'rev', reasoningEffort: 'low' }),
+    }))
+    expect(resumeRes.status).toBe(200)
+    expect(swarm.resumeWorker).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ name: 'rev', reasoningEffort: 'low' }),
+      expect.anything(),
+      true,
+    )
+
+    const replaceRes = await actionRoute(new Request('http://local/api/swarm.action', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'sess-1', action: 'replace', name: 'rev', reasoningEffort: 'high' }),
+    }))
+    expect(replaceRes.status).toBe(200)
+    expect(swarm.replaceWorker).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ name: 'rev', reasoningEffort: 'high' }),
+      expect.anything(),
+      true,
+    )
+  })
+
+  it('forwards isolated and readOnly flags on add and replace', async () => {
+    const { routes, swarm } = setupRoutes()
+    const actionRoute = routes.get(SWARM_ACTION_PATH)!.fetch
+
+    const addRes = await actionRoute(new Request('http://local/api/swarm.action', {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionId: 'sess-1',
+        action: 'add',
+        name: 'blind-audit',
+        brief: 'Audit diff blindly',
+        isolated: true,
+        readOnly: true,
+      }),
+    }))
+    expect(addRes.status).toBe(200)
+    expect(swarm.addWorkers).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ name: 'blind-audit', isolated: true, readOnly: true }),
+      expect.anything(),
+      true,
+    )
+
+    const replaceRes = await actionRoute(new Request('http://local/api/swarm.action', {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionId: 'sess-1',
+        action: 'replace',
+        name: 'blind-audit',
+        isolated: true,
+        readOnly: true,
+      }),
+    }))
+    expect(replaceRes.status).toBe(200)
+    expect(swarm.replaceWorker).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ name: 'blind-audit', isolated: true, readOnly: true }),
+      expect.anything(),
+      true,
+    )
+  })
 })

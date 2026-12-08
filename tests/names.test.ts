@@ -57,9 +57,15 @@ describe('@mention extraction & dispatch targets', () => {
     expect(extractMentions(text, known)).toEqual(['api-dev', 'ui-dev', 'coordinator'])
   })
 
-  it('expands @all and never wakes the sender', () => {
-    const active = ['coordinator', 'api-dev', 'ui-dev']
-    expect(resolveDispatchTargets(['all'], 'coordinator', active)).toEqual(['api-dev', 'ui-dev'])
+  it('expands @all and never wakes the sender (and respects excludeFromAll for isolated workers)', () => {
+    const active = ['coordinator', 'api-dev', 'ui-dev', 'blind-rev']
+    expect(resolveDispatchTargets(['all'], 'coordinator', active)).toEqual(['api-dev', 'ui-dev', 'blind-rev'])
+    expect(
+      resolveDispatchTargets(['all'], 'coordinator', active, { excludeFromAll: new Set(['blind-rev']) }),
+    ).toEqual(['api-dev', 'ui-dev'])
+    expect(
+      resolveDispatchTargets(['blind-rev'], 'coordinator', active, { excludeFromAll: new Set(['blind-rev']) }),
+    ).toEqual(['blind-rev'])
     expect(resolveDispatchTargets(['api-dev', 'coordinator'], 'api-dev', active)).toEqual(['coordinator'])
   })
 
