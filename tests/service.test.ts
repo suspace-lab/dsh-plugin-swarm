@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import { apply } from '../src/host/index.ts'
@@ -65,6 +65,7 @@ function createMockHost(options: {
   }> = []
   const toolGuards: Array<(execution: Readonly<DshToolExecution>) => string | undefined> = []
   const sandboxModeCalls: Array<{ readonly sessionId: string; readonly mode: string }> = []
+  const writableRootCalls: Array<{ readonly sessionId: string; readonly root: string }> = []
 
   // In-memory stand-in for `ctx.storageDomain` (records survive across `apply` calls).
   const domainRecords = new Map<string, unknown>()
@@ -223,6 +224,9 @@ function createMockHost(options: {
       get: session => session.header.cwd ?? '/workspace',
     },
     sandboxPolicy: {
+      registerWritableRoot(session, root) {
+        writableRootCalls.push({ sessionId: session.id, root })
+      },
       setSandboxMode(session, mode) {
         sandboxModeCalls.push({ sessionId: session.id, mode })
       },
@@ -325,6 +329,7 @@ function createMockHost(options: {
       return undefined
     },
     sandboxModeCalls,
+    writableRootCalls,
     commands,
     routes,
     sentMessages,
@@ -1665,6 +1670,92 @@ describe('SwarmService end-to-end integration', () => {
       await swarmTool.execute({ action: 'kill', name: 'writer', force: true }, { agent: host.root, signal })
     } finally {
       await rm(repoDir, { recursive: true, force: true })
+    }
+  })
+
+  it('places default share/branch workspaces inside <repo>/.agents/swarm-worktrees and registers sandbox writable roots accurately', async () => {
+    const repoDir = await initTempGitRepo()
+    const externalWsRoot = await mkdtemp(join(tmpdir(), 'dsh-swarm-ext-ws-'))
+    try {
+      // 1. Default config: workspaces live inside `<repo>/.agents/swarm-worktrees`
+      const host = createMockHost({ cwd: repoDir })
+      await apply(host.ctx, { enableWorkspaces: true })
+      const swarmTool = host.tools.get('swarm')!
+      const signal = new AbortController().signal
+
+      await swarmTool.execute(
+        { action: 'add', name: 'share-dev', brief: 'Edit module A', workspace: 'share' },
+        { agent: host.root, signal },
+      )
+      await swarmTool.execute(
+        { action: 'add', name: 'branch-dev', brief: 'Experiment B', workspace: 'branch' },
+        { agent: host.root, signal },
+      )
+
+      const service = host.getService()!
+      const view = await service.getView(host.root)
+      const shareMember = view.members.find(m => m.name === 'share-dev')!
+      const branchMember = view.members.find(m => m.name === 'branch-dev')!
+      const expectedPool = resolve(repoDir, '.agents', 'swarm-worktrees')
+      expect(resolve(shareMember.workspacePath!).startsWith(`${expectedPool}/`)).toBe(true)
+      expect(resolve(branchMember.workspacePath!).startsWith(`${expectedPool}/`)).toBe(true)
+
+      // Parent git status stays completely clean because `.git/info/exclude` ignores `/.agents/swarm-worktrees/`.
+      const { stdout: statusOut } = await execFileAsync(
+        'git',
+        ['status', '--porcelain=v1', '--untracked-files=all'],
+        { cwd: repoDir },
+      )
+      expect(statusOut.trim()).toBe('')
+
+      // `share` registers `repoDir` on worker session (covering both `.git` and repo-local worktree);
+      // `branch` registers its isolated clone root on worker session; neither needs extra roots on coordinator.
+      const shareRoots = host.writableRootCalls
+        .filter(c => c.sessionId === shareMember.sessionId)
+        .map(c => resolve(c.root))
+      expect(shareRoots).toEqual([resolve(repoDir)])
+
+      const branchRoots = host.writableRootCalls
+        .filter(c => c.sessionId === branchMember.sessionId)
+        .map(c => resolve(c.root))
+      expect(branchRoots).toEqual([resolve(branchMember.workspacePath!)])
+
+      const coordinatorRoots = host.writableRootCalls.filter(c => c.sessionId === host.root.id)
+      expect(coordinatorRoots).toEqual([])
+
+      // Kill both cleanly and verify `.agents` wrapper is removed when empty.
+      await swarmTool.execute({ action: 'kill', name: 'share-dev', force: true }, { agent: host.root, signal })
+      await swarmTool.execute({ action: 'kill', name: 'branch-dev', force: true }, { agent: host.root, signal })
+      expect(existsSync(join(repoDir, '.agents'))).toBe(false)
+
+      // 2. External `workspaceRootDir` config: registers BOTH `repoDir` + external worktree root on worker AND external root on coordinator.
+      const extHost = createMockHost({ cwd: repoDir })
+      await apply(extHost.ctx, { enableWorkspaces: true, workspaceRootDir: externalWsRoot })
+      const extTool = extHost.tools.get('swarm')!
+
+      await extTool.execute(
+        { action: 'add', name: 'ext-dev', brief: 'Edit outside repo', workspace: 'share' },
+        { agent: extHost.root, signal },
+      )
+      const extView = await extHost.getService()!.getView(extHost.root)
+      const extMember = extView.members.find(m => m.name === 'ext-dev')!
+      expect(resolve(extMember.workspacePath!).startsWith(`${resolve(externalWsRoot)}/`)).toBe(true)
+
+      const extWorkerRoots = extHost.writableRootCalls
+        .filter(c => c.sessionId === extMember.sessionId)
+        .map(c => resolve(c.root))
+      expect(extWorkerRoots).toContain(resolve(repoDir))
+      expect(extWorkerRoots).toContain(resolve(extMember.workspacePath!))
+
+      const extCoordRoots = extHost.writableRootCalls
+        .filter(c => c.sessionId === extHost.root.id)
+        .map(c => resolve(c.root))
+      expect(extCoordRoots).toEqual([resolve(extMember.workspacePath!)])
+
+      await extTool.execute({ action: 'kill', name: 'ext-dev', force: true }, { agent: extHost.root, signal })
+    } finally {
+      await rm(repoDir, { recursive: true, force: true })
+      await rm(externalWsRoot, { recursive: true, force: true })
     }
   })
 })

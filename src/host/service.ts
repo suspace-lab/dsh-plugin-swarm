@@ -54,6 +54,7 @@ import {
   cleanupWorkerWorkspace,
   findGitRepoRoot,
   inspectWorkspaceSafety,
+  isSameOrWithinPath,
   provisionWorkerWorkspace,
   type OrphanWorkspaceCleanupResult,
 } from './workspace.ts'
@@ -454,6 +455,10 @@ export class SwarmService {
     this.rateLimitPerMinute = Math.max(0, config.rateLimitPerMinute ?? 30)
     if (typeof config.maxDepth === 'number' && Number.isInteger(config.maxDepth) && config.maxDepth >= 1) {
       this.maxDepth = config.maxDepth
+    }
+    const configuredWorkspaceRoot = config.workspaceRootDir?.trim()
+    if (configuredWorkspaceRoot) {
+      this.workspaceRootDir = configuredWorkspaceRoot
     }
     this.store = new SwarmStore(this.maxLiveWorkers)
   }
@@ -1193,8 +1198,13 @@ export class SwarmService {
         throw error
       }
 
-      if (provisioned.mode === 'share') {
-        await this.registerShareWritableRoot(activation.childId, baseCwd)
+      if (provisioned.mode !== 'inherit') {
+        this.registerWorkspaceWritableRoots(root, activation.childId, {
+          mode: provisioned.mode,
+          ...(provisioned.repoRoot ? { repoRoot: provisioned.repoRoot } : {}),
+          workspacePath: provisioned.workspacePath,
+          ...(provisioned.provisionedRoot ? { provisionedRoot: provisioned.provisionedRoot } : {}),
+        })
       }
       if (readOnly) {
         await this.applyReadOnlySandbox(activation.childId)
@@ -1776,6 +1786,8 @@ export class SwarmService {
     // 2. Provision a workspace only if we are NOT inheriting the old worker's isolated workspace.
     let workspaceMode: SwarmWorkspaceMode = readOnly ? 'inherit' : target.workspaceMode
     let workspacePath = readOnly ? baseCwd : target.workspacePath
+    let workspaceProvisionedRoot: string | undefined = readOnly ? undefined : target.workspacePath
+    let workspaceRepoRoot: string | undefined
     let gitBranch = readOnly ? undefined : target.gitBranch
     let provisionedFresh = false
 
@@ -1792,8 +1804,12 @@ export class SwarmService {
       })
       workspaceMode = provisioned.mode
       workspacePath = provisioned.workspacePath
+      workspaceProvisionedRoot = provisioned.provisionedRoot
+      workspaceRepoRoot = provisioned.repoRoot
       gitBranch = provisioned.gitBranch
       provisionedFresh = provisioned.mode !== 'inherit'
+    } else if (workspaceMode !== 'inherit') {
+      workspaceRepoRoot = await findGitRepoRoot(baseCwd)
     }
 
     const sourcePosts = isolated
@@ -1876,8 +1892,13 @@ export class SwarmService {
       throw error
     }
 
-    if (workspaceMode === 'share') {
-      await this.registerShareWritableRoot(activation.childId, baseCwd)
+    if (workspaceMode !== 'inherit') {
+      this.registerWorkspaceWritableRoots(root, activation.childId, {
+        mode: workspaceMode,
+        ...(workspaceRepoRoot ? { repoRoot: workspaceRepoRoot } : {}),
+        workspacePath,
+        ...(workspaceProvisionedRoot ? { provisionedRoot: workspaceProvisionedRoot } : {}),
+      })
     }
     if (readOnly) {
       await this.applyReadOnlySandbox(activation.childId)
@@ -2791,17 +2812,53 @@ export class SwarmService {
     return post
   }
 
-  private async registerShareWritableRoot(childSessionId: string, baseCwd: string): Promise<void> {
+  private registerWorkspaceWritableRoots(
+    root: DshAgent,
+    childSessionId: string,
+    info: {
+      readonly mode: Exclude<SwarmWorkspaceMode, 'inherit'>
+      readonly repoRoot?: string
+      readonly workspacePath: string
+      readonly provisionedRoot?: string
+    },
+  ): void {
     const policy = this.ctx.get<DshSandboxPolicy>('sandboxPolicy')
     if (!policy || typeof policy.registerWritableRoot !== 'function') return
     const childAgent = this.ctx.agents.get(childSessionId)
-    if (!childAgent) return
-    const repoRoot = await findGitRepoRoot(baseCwd)
-    if (!repoRoot) return
-    try {
-      policy.registerWritableRoot(childAgent.session, repoRoot)
-    } catch {
-      // Best-effort: host sandbox policy may reject registration on unsupported platforms.
+    const workRoot = info.provisionedRoot ?? info.workspacePath
+
+    const register = (session: DshSession, dir: string, label: string): void => {
+      try {
+        policy.registerWritableRoot!(session, dir)
+      } catch (err) {
+        this.ctx.logger?.warn?.(
+          `[dsh-plugin-swarm] Failed to register writable sandbox root "${dir}" for ${label}: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+
+    if (childAgent) {
+      const childRoots = new Set<string>()
+      // For `share` worktrees, `.git` points into `<repoRoot>/.git/worktrees/...`,
+      // so `repoRoot` must be writable for `git add && git commit` even when the host
+      // anchors the child session's `header.cwd` on the worktree directory.
+      if (info.mode === 'share' && info.repoRoot) {
+        childRoots.add(info.repoRoot)
+      }
+      // Also register the isolated workspace root itself when it is not already covered
+      // by `repoRoot` (e.g. `branch` mode or a custom external `workspaceRootDir`).
+      if (workRoot && (!info.repoRoot || !childRoots.has(info.repoRoot) || !isSameOrWithinPath(info.repoRoot, workRoot))) {
+        childRoots.add(workRoot)
+      }
+      for (const dir of childRoots) {
+        register(childAgent.session, dir, `worker session ${childSessionId}`)
+      }
+    }
+
+    // If an isolated workspace is configured outside `repoRoot`, also grant the coordinator
+    // session access so it can inspect, verify, and merge worker deliverables.
+    if (workRoot && (!info.repoRoot || !isSameOrWithinPath(info.repoRoot, workRoot))) {
+      register(root.session, workRoot, `coordinator session ${root.id}`)
     }
   }
 

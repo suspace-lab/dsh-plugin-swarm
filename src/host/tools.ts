@@ -167,7 +167,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           type: 'string',
           enum: [...workspaceEnum],
           description: swarm.enableWorkspaces
-            ? 'For `add`: "inherit" (default), "share" (git worktree from HEAD), or "branch" (local clone).'
+            ? 'For `add`: "inherit" (default), "share" (repo-local git worktree from HEAD under `.agents/swarm-worktrees`), or "branch" (repo-local clone).'
             : 'For `add`: "inherit" only (isolated workspaces are disabled by plugin configuration).',
         },
         preserve_workspace: {

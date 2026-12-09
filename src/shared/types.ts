@@ -186,6 +186,8 @@ export interface SwarmPluginConfig {
   readonly rateLimitPerMinute?: number
   /** Optional subagent nesting depth override (defaults to host/user Settings policy when omitted). */
   readonly maxDepth?: number
+  /** Optional base directory for isolated worker workspaces (`share`/`branch`). Defaults to `<repo>/.agents/swarm-worktrees` inside the repository so workers stay within DSH's default `workspace-write` sandbox; relative paths resolve from the repo root. */
+  readonly workspaceRootDir?: string
 }
 
 /** HTTP API request/response payloads for Desktop & WebUI client <-> host communication. */

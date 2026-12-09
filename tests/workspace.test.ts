@@ -1,15 +1,17 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   cleanupOrphanWorkspaces,
   cleanupWorkerWorkspace,
+  defaultWorkspaceBaseDir,
   inspectWorkspaceSafety,
   provisionWorkerWorkspace,
+  repoWorkspaceBaseDir,
 } from '../src/host/workspace.ts'
 
 const execFileAsync = promisify(execFile)
@@ -287,5 +289,166 @@ describe('workspace isolation manager', () => {
       workerName: '--upload-pack=bad',
       workspaceRootDir: wsRoot,
     })).rejects.toThrow(/Invalid worker name/)
+  })
+
+  it('defaults isolated workspaces inside <repo>/.agents/swarm-worktrees with .git/info/exclude and prunes empty wrappers', async () => {
+    const repo = await initTempGitRepo()
+    dirsToClean.push(repo)
+
+    expect(defaultWorkspaceBaseDir(repo)).toBe(repoWorkspaceBaseDir(repo))
+
+    // Provision both share and branch without workspaceRootDir override.
+    const shared = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-local-1',
+      workerName: 'coder',
+    })
+    const branched = await provisionWorkerWorkspace({
+      mode: 'branch',
+      baseCwd: repo,
+      sessionId: 'sess-local-1',
+      workerName: 'clone',
+    })
+
+    const expectedPool = resolve(repo, '.agents', 'swarm-worktrees')
+    expect(resolve(shared.workspacePath).startsWith(`${expectedPool}/`)).toBe(true)
+    expect(resolve(branched.workspacePath).startsWith(`${expectedPool}/`)).toBe(true)
+    expect(resolve(shared.repoRoot!)).toBe(resolve(repo))
+
+    // `.git/info/exclude` is updated once (idempotently) and parent `git status` stays completely clean.
+    const excludeText = await readFile(join(repo, '.git', 'info', 'exclude'), 'utf8')
+    expect(excludeText.match(/\/\.agents\/swarm-worktrees\//g)).toHaveLength(1)
+    const { stdout: parentStatus } = await execFileAsync(
+      'git',
+      ['status', '--porcelain=v1', '--untracked-files=all'],
+      { cwd: repo },
+    )
+    expect(parentStatus.trim()).toBe('')
+
+    // Worker commits in repo-local share worktree and merges back cleanly.
+    await writeFile(join(shared.workspacePath, 'feature.ts'), 'export const ok = 1\n', 'utf8')
+    await execFileAsync('git', ['add', 'feature.ts'], { cwd: shared.workspacePath })
+    await execFileAsync('git', ['commit', '-m', 'add feature'], { cwd: shared.workspacePath })
+    await execFileAsync('git', ['merge', shared.gitBranch!], { cwd: repo })
+    expect(existsSync(join(repo, 'feature.ts'))).toBe(true)
+
+    // Preserve `.agents` when sibling directory exists, remove `.agents/swarm-worktrees` when empty.
+    const skillsDir = join(repo, '.agents', 'skills')
+    await mkdir(skillsDir, { recursive: true })
+    await cleanupWorkerWorkspace({ mode: 'share', workspacePath: shared.workspacePath, baseCwd: repo })
+    await cleanupWorkerWorkspace({ mode: 'branch', workspacePath: branched.workspacePath, baseCwd: repo })
+    expect(existsSync(expectedPool)).toBe(false)
+    expect(existsSync(skillsDir)).toBe(true)
+
+    // When `.agents` has no siblings left, cleanup also removes the empty `.agents` directory.
+    await rm(skillsDir, { recursive: true, force: true })
+    const second = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-local-2',
+      workerName: 'solo',
+    })
+    await cleanupWorkerWorkspace({ mode: 'share', workspacePath: second.workspacePath, baseCwd: repo })
+    expect(existsSync(join(repo, '.agents'))).toBe(false)
+  })
+
+  it('never walks up into or deletes the parent repository when a repo-local workspace loses .git', async () => {
+    const repo = await initTempGitRepo()
+    dirsToClean.push(repo)
+
+    const shared = await provisionWorkerWorkspace({
+      mode: 'share',
+      baseCwd: repo,
+      sessionId: 'sess-guard',
+      workerName: 'broken',
+    })
+
+    // Simulate corrupted repo-local worktree whose `.git` file was deleted.
+    await rm(join(shared.workspacePath, '.git'), { force: true })
+
+    // Safety inspection fails closed instead of reading parent repo git status.
+    const safety = await inspectWorkspaceSafety({
+      mode: 'share',
+      workspacePath: shared.workspacePath,
+      baseCwd: repo,
+    })
+    expect(safety.safe).toBe(false)
+    expect(safety.reason).toMatch(/missing \.git/i)
+
+    // Forced cleanup deletes ONLY the broken worktree directory and leaves the parent repo intact!
+    const cleaned = await cleanupWorkerWorkspace({
+      mode: 'share',
+      workspacePath: shared.workspacePath,
+      baseCwd: repo,
+      force: true,
+    })
+    expect(cleaned).toBe(true)
+    expect(existsSync(shared.workspacePath)).toBe(false)
+    expect(existsSync(join(repo, 'README.md'))).toBe(true)
+    expect(existsSync(join(repo, '.git'))).toBe(true)
+
+    // Direct cleanup targeting the parent repo root itself is always refused.
+    await expect(cleanupWorkerWorkspace({
+      mode: 'share',
+      workspacePath: repo,
+      baseCwd: repo,
+      force: true,
+    })).rejects.toThrow(/Refusing to remove parent repository/i)
+  })
+
+  it('sweeps both repo-local and legacy DSH_HOME orphans when workspaceRootDir is omitted and supports relative workspaceRootDir', async () => {
+    const repo = await initTempGitRepo()
+    const fakeDshHome = await mkdtemp(join(tmpdir(), 'dsh-swarm-home-'))
+    dirsToClean.push(repo, fakeDshHome)
+
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = fakeDshHome
+    try {
+      const repoLocalOrphan = await provisionWorkerWorkspace({
+        mode: 'share',
+        baseCwd: repo,
+        sessionId: 'sess-dual-1',
+        workerName: 'new-orphan',
+      })
+      const legacyRoot = join(fakeDshHome, 'swarm-workspaces')
+      const legacyOrphan = await provisionWorkerWorkspace({
+        mode: 'share',
+        baseCwd: repo,
+        sessionId: 'sess-dual-1',
+        workerName: 'old-orphan',
+        workspaceRootDir: legacyRoot,
+      })
+
+      const res = await cleanupOrphanWorkspaces({
+        sessionId: 'sess-dual-1',
+        baseCwd: repo,
+        activeWorkspacePaths: new Set(),
+      })
+      expect(res.failed).toEqual([])
+      expect(res.skipped).toEqual([])
+      expect(res.removed).toHaveLength(2)
+      expect(existsSync(repoLocalOrphan.workspacePath)).toBe(false)
+      expect(existsSync(legacyOrphan.workspacePath)).toBe(false)
+
+      // Relative workspaceRootDir resolves inside repo and updates `.git/info/exclude`.
+      const custom = await provisionWorkerWorkspace({
+        mode: 'share',
+        baseCwd: repo,
+        sessionId: 'sess-rel-1',
+        workerName: 'custom',
+        workspaceRootDir: '.custom-wt',
+      })
+      expect(resolve(custom.workspacePath).startsWith(`${resolve(repo, '.custom-wt')}/`)).toBe(true)
+      const excludeText = await readFile(join(repo, '.git', 'info', 'exclude'), 'utf8')
+      expect(excludeText).toContain('/.custom-wt/')
+      await cleanupWorkerWorkspace({ mode: 'share', workspacePath: custom.workspacePath, baseCwd: repo })
+    } finally {
+      if (prevDshHome === undefined) {
+        delete process.env.DSH_HOME
+      } else {
+        process.env.DSH_HOME = prevDshHome
+      }
+    }
   })
 })
