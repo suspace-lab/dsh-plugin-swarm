@@ -349,10 +349,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
           const title = args.title?.trim()
           if (!title) throw new SwarmToolArgsError(['title: required for action="title"'])
           const view = await swarm.setTitle(caller, title)
-          const nudge = view.liveWorkers === 0
-            ? ' No workers are live yet — spawn worker(s) with `swarm({ action: "add", ... })` in this turn before ending your turn.'
-            : ''
-          return `Swarm title set to "${view.title}".${nudge}`
+          return `Swarm title set to "${view.title}".`
         }
 
         case 'add': {
@@ -474,12 +471,6 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
             parts.push(`Skipped: ${skipped.map(s => `@${s.name} (${s.reason})`).join('; ')}.`)
           }
           parts.push(`Live workers: ${view.liveWorkers}/${view.maxLiveWorkers}.`)
-          const workingWorkers = view.members.filter(m => m.role === 'worker' && m.state === 'working')
-          const lastNonSystem = [...view.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
-          const alreadyDone = Boolean(lastNonSystem && lastNonSystem.author === 'coordinator' && /^\s*\[done\]/i.test(lastNonSystem.content))
-          if (caller.id === swarm.rootOf(caller).id && workingWorkers.length === 0 && !alreadyDone) {
-            parts.push('No workers are currently working — spawn the next wave, wake an idle worker via `swarm_post`, or post `[done] <summary>` before ending your turn.')
-          }
           return parts.join(' ')
         }
       }
@@ -592,7 +583,7 @@ export function registerSwarmTools(ctx: DshHostContext, swarm: SwarmService): vo
     description: [
       'Block the current turn until another swarm member posts a relevant message after `since` (or until `timeout_ms` elapses). ONLY use when a Swarm is already active.',
       'Returns new `messages` directly (no need to call `swarm_read` afterward for the same range) and returns immediately if a matching post already arrived.',
-      'IMPORTANT (DSH behavior): Workers should NOT call `swarm_wait` after finishing — call `swarm_post` and end your turn instead so you enter `waiting` cleanly.',
+      'IMPORTANT (DSH behavior): this holds your current turn open until woken or timed out. Coordinator: prefer briefly replying to the user and ending your turn after spawning workers (worker `@coordinator` posts will wake you automatically); only call `swarm_wait` when you explicitly need to wait silently inside the same turn. Workers should NOT call `swarm_wait` after finishing — call `swarm_post` and end your turn instead so you enter `waiting` cleanly.',
     ].join(' '),
     timeoutMs: 310_000,
     parameters: {

@@ -2272,8 +2272,7 @@ export class SwarmService {
           '  - When a worker is `stopped` or `FAILED` once, try `swarm({ action: "resume", name })` first (0 extra slots). If it fails repeatedly (`x2+`) or `resume` fails, use `swarm({ action: "replace", name, model? })` to hand off its task and isolated workspace at **0 net slots** (works even at full capacity).',
           '  - Keep `waiting` workers if follow-up work is coming; once a `[done]` worker\'s changes are landed (or a failed worker is unneeded), free its slot with `swarm({ action: "kill", name })`, `names: [...]`, or `filter: "done" | "failed"`. Killing a worker does NOT kill helpers it added.',
           '- **Waiting, stalls & wrap-up**:',
-          '  - **Never end your turn with 0 working workers** unless you have already posted `[done] <summary>` or are explicitly waiting for a user decision. Do NOT narrate a plan or stop after `title` / read-only lookups / `kill` without calling `swarm({ action: "add", ... })` or waking a worker — if no worker is running, nothing will wake you up.',
-          '  - Once at least one worker is `working`, either block synchronously via `swarm_wait({ since })` (pass the highest `#seq` you have seen; it returns new `messages` directly so do NOT immediately call `swarm_read({ since })` again) or briefly update the user and end your turn (worker `@coordinator` posts will wake you).',
+          '  - Once workers are `working`, prefer briefly updating the user and ending your turn — worker `@coordinator` posts will wake you automatically without blocking the UI. Only call `swarm_wait({ since })` when you explicitly need to wait silently inside the same turn (pass the highest `#seq` you have seen; it returns new `messages` directly so do NOT immediately call `swarm_read({ since })` again).',
           '  - If a `Stall Warning` appears or every worker is `waiting` while the goal is unfinished, unblock it immediately: route unaddressed results, re-ping unanswered mentions, `resume`/`replace` failed workers, or assign the next step.',
           '  - Before giving the final answer to the user, post one line `[done] <summary>` (with NO `@`) on the board.',
         ]
@@ -2426,7 +2425,6 @@ export class SwarmService {
         : '')
 
     const isCoordinator = selfName === COORDINATOR_NAME
-    const needsSpawnHint = isCoordinator && goalActive && liveWorkers.length === 0 && !stallWarning
     const lines = [
       `### Live Swarm State ("${state.title}")`,
       `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
@@ -2435,9 +2433,6 @@ export class SwarmService {
         ? [`**Storage Warning**: durable storage unavailable${this.store.lastError ? ` (${this.store.lastError})` : ''}; board state is in-memory only.`]
         : []),
       ...(isCoordinator && stallWarning ? [`**Stall Warning**: ${stallWarning}`] : []),
-      ...(needsSpawnHint
-        ? ['**Action Required**: 0 workers are live — spawn worker(s) with `swarm({ action: "add", ... })` before ending your turn (or post `[done] <summary>` if complete).']
-        : []),
       '',
       '### Swarm Roster',
       ...rosterLines,

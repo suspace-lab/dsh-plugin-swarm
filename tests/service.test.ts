@@ -1305,12 +1305,12 @@ describe('SwarmService end-to-end integration', () => {
     await swarmCmd.handler({ agent: host.root, rawInput: 'Fix auth bug with workers', attachments: [] })
     expect(host.steered).toHaveLength(1)
 
-    // Coordinator sets title without spawning workers -> tool returns 0-worker reminder
+    // Coordinator sets title without spawning workers -> clean title response
     const titleRes = await swarmTool.execute(
       { action: 'title', title: 'Auth Fix' },
       { agent: host.root, signal },
     ) as string
-    expect(titleRes).toContain('No workers are live yet')
+    expect(titleRes).toBe('Swarm title set to "Auth Fix".')
 
     // Live view surfaces stallWarning even when 0 workers have been spawned
     const viewBefore = await service.getView(host.root)

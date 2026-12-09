@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-swarm",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "icon": "./icon.svg",
   "description": "Antigravity-style multi-agent Swarm plugin for DeepSeek Harness (DSH): shared message board, @mention routing, git worktree isolation, hot model switching, and Desktop/WebUI board panel.",
   "license": "MIT",
