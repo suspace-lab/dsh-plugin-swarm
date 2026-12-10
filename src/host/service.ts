@@ -14,6 +14,7 @@ import {
   COORDINATOR_NAME,
   expandRosterNames,
   extractMentions,
+  isCoordinatorDonePost,
   isDonePost,
   resolveDispatchTargets,
   resolveGroupTargets,
@@ -351,6 +352,16 @@ interface BoardWaiter {
 
 interface CoordinatorGuardState {
   goalActive: boolean
+  /**
+   * True only between a fresh kickoff (`/swarm <goal>` or initial `title` before any worker exists)
+   * and the first worker spawn (`addWorkers`). Only while `awaitingInitialSpawn` is true does
+   * `0 live workers` count as a kickoff stall; once workers have been spawned and later all killed,
+   * returning to `0 live workers` cleanly disarms the guard instead of looping.
+   */
+  awaitingInitialSpawn: boolean
+  /** Board head sequence at the start of this goal so prior rounds' `[done]` posts do not satisfy it. */
+  goalStartSeq: number
+  /** Monotonic nudge counter for the current goal; only reset on explicit user action. */
   nudgesSent: number
   timer?: ReturnType<typeof setTimeout>
 }
@@ -430,11 +441,13 @@ export class SwarmService {
   private readonly postRateWindows = new Map<string, number[]>()
   /** Per-root coordinator continuation guard state (prevents premature idle stalls with 0 working workers). */
   private readonly coordinatorGuards = new Map<string, CoordinatorGuardState>()
+  /** Tracks root sessionIds whose coordinator has entered `running` so direct board deliveries can be marked read on turn end. */
+  private readonly coordinatorRunning = new Set<string>()
   /** Optional workspace base directory override (used in tests). */
   workspaceRootDir?: string
   /** Debounce delay before nudging an idle coordinator with 0 working workers (overridable in tests). */
   coordinatorGuardDelayMs = DEFAULT_COORDINATOR_GUARD_DELAY_MS
-  /** Maximum automatic continuation nudges per stall episode before surfacing stall warning only. */
+  /** Maximum automatic continuation nudges per stall episode before disarming. */
   maxCoordinatorNudges = DEFAULT_MAX_COORDINATOR_NUDGES
   /** Maximum automatic continuation nudges for a worker that ends a turn prematurely without `[done]` or `@mention`. */
   maxWorkerNudges = DEFAULT_MAX_COORDINATOR_NUDGES
@@ -468,6 +481,8 @@ export class SwarmService {
     this.ctx.effect(() => () => {
       this.rejectAllWaiters('Swarm plugin unloaded.')
       this.clearAllCoordinatorGuards()
+      this.coordinatorRunning.clear()
+      this.deliveredDirectSeqs.clear()
       this.workerPrematureStops.clear()
       this.actionablePostInTurn.clear()
       for (const activation of this.activations.values()) {
@@ -514,6 +529,8 @@ export class SwarmService {
       const id = extractAgentIdEvent(args)
       if (id) {
         this.clearCoordinatorGuard(id)
+        this.coordinatorRunning.delete(id)
+        this.deliveredDirectSeqs.delete(id)
         this.workerPrematureStops.delete(id)
         this.actionablePostInTurn.delete(id)
       }
@@ -521,14 +538,47 @@ export class SwarmService {
   }
 
   /** Mark a root session's swarm goal as actively in flight (resets continuation-guard nudge budget). */
-  markGoalActive(root: DshAgent): void {
+  markGoalActive(
+    root: DshAgent,
+    options: { readonly awaitingInitialSpawn?: boolean } = {},
+  ): void {
     const existing = this.coordinatorGuards.get(root.id)
     if (existing?.timer !== undefined) {
       clearTimeout(existing.timer)
       existing.timer = undefined
     }
+    const goalStartSeq = headSeqOf(this.stateOf(root.session))
     this.coordinatorGuards.set(root.id, {
       goalActive: true,
+      awaitingInitialSpawn: options.awaitingInitialSpawn !== false,
+      goalStartSeq,
+      nudgesSent: 0,
+    })
+  }
+
+  /**
+   * Transition the coordinator continuation guard once workers have been spawned.
+   * Preserves `nudgesSent` on agent-initiated spawns so a guard-triggered respawn cannot
+   * infinitely reset the nudge budget; only explicit user spawns (`isUser: true`) reset it.
+   */
+  private recordWorkersSpawned(root: DshAgent, isUser: boolean): void {
+    const existing = this.coordinatorGuards.get(root.id)
+    if (existing) {
+      if (existing.timer !== undefined) {
+        clearTimeout(existing.timer)
+        existing.timer = undefined
+      }
+      existing.goalActive = true
+      existing.awaitingInitialSpawn = false
+      if (isUser) {
+        existing.nudgesSent = 0
+      }
+      return
+    }
+    this.coordinatorGuards.set(root.id, {
+      goalActive: true,
+      awaitingInitialSpawn: false,
+      goalStartSeq: headSeqOf(this.stateOf(root.session)),
       nudgesSent: 0,
     })
   }
@@ -935,9 +985,15 @@ export class SwarmService {
     }
     const trimmed = title.trim()
     if (!trimmed) throw new Error('Swarm title must not be empty.')
+    const stateBefore = this.stateOf(root.session)
+    const shouldArmKickoffGuard = !isUser
+      && !this.coordinatorGuards.has(root.id)
+      && stateBefore.title === 'Swarm'
+      && stateBefore.members.every(m => m.role !== 'worker')
     const view = await this.activate(root, trimmed)
-    if (!isUser) {
-      this.markGoalActive(root)
+    if (shouldArmKickoffGuard) {
+      this.markGoalActive(root, { awaitingInitialSpawn: true })
+      return this.getView(root)
     }
     return view
   }
@@ -1239,7 +1295,7 @@ export class SwarmService {
       spawnedRecords.push(record)
     }
 
-    this.markGoalActive(root)
+    this.recordWorkersSpawned(root, isUser)
     const view = await this.getView(root)
     const spawnedSet = new Set(spawnedRecords.map(r => r.name))
     return {
@@ -1294,9 +1350,9 @@ export class SwarmService {
     if (authorRole === 'worker' && (options.kind ?? 'message') === 'message' && isDonePost(trimmed)) {
       this.recordMemberDone(root, authorName, post.seq)
     }
-    if (authorRole === 'coordinator' && (options.kind ?? 'message') === 'message' && /^\s*\[done\]/i.test(trimmed)) {
+    if (authorRole === 'coordinator' && (options.kind ?? 'message') === 'message' && isCoordinatorDonePost(trimmed)) {
       this.clearCoordinatorGuard(root.id)
-    } else if (authorRole === 'worker' || isUser) {
+    } else if (isUser) {
       this.resetCoordinatorNudgeBudget(root.id)
     }
 
@@ -2188,6 +2244,15 @@ export class SwarmService {
       killedNames.push(target.name)
     }
 
+    if (isUser && killedNames.length > 0) {
+      const updatedState = this.stateOf(root.session)
+      const remainingLiveWorkers = updatedState.members.filter(m => m.role === 'worker' && !m.killed).length
+      const guard = this.coordinatorGuards.get(root.id)
+      if (remainingLiveWorkers === 0 && guard && !guard.awaitingInitialSpawn) {
+        this.clearCoordinatorGuard(root.id)
+      }
+    }
+
     const cleanedWorkspace = hadIsolatedWorkspace && allWorkspacesCleaned
     return {
       killed: killedNames.join(', '),
@@ -2379,8 +2444,9 @@ export class SwarmService {
       ...(m.wakeMode ? { wakeMode: m.wakeMode } : {}),
       ...(m.isolated ? { isolated: true } : {}),
     }))
-    const goalActive = this.coordinatorGuards.get(root.id)?.goalActive === true
-    const stallWarning = this.computeStallWarning(state, liveMemberSummaries, goalActive)
+    const guard = this.coordinatorGuards.get(root.id)
+    const awaitingInitialSpawn = guard?.goalActive === true && guard.awaitingInitialSpawn === true
+    const stallWarning = this.computeStallWarning(state, liveMemberSummaries, guard)
 
     const rosterLines = activeMembers.map(m => {
       const liveState = this.computeMemberState(m)
@@ -2429,6 +2495,9 @@ export class SwarmService {
       `### Live Swarm State ("${state.title}")`,
       `Board head: #${head} (your last_read_seq: #${selfReadSeq}, unread: ${selfUnread}).`,
       capacityLine,
+      ...(isCoordinator && liveWorkers.length === 0 && !awaitingInitialSpawn
+        ? ['Swarm status: idle (0 live workers). Answer normal follow-up questions directly; only spawn new workers if a new multi-agent task is needed.']
+        : []),
       ...(!this.store.isDurable
         ? [`**Storage Warning**: durable storage unavailable${this.store.lastError ? ` (${this.store.lastError})` : ''}; board state is in-memory only.`]
         : []),
@@ -2509,8 +2578,8 @@ export class SwarmService {
     })
 
     const liveWorkers = state.members.filter(m => m.role === 'worker' && !m.killed).length
-    const goalActive = this.coordinatorGuards.get(root.id)?.goalActive === true
-    const stallWarning = this.computeStallWarning(state, members, goalActive)
+    const guard = this.coordinatorGuards.get(root.id)
+    const stallWarning = this.computeStallWarning(state, members, guard)
     const etag = this.computeViewEtag(state, members, head, stallWarning)
     const availableModels = includeModels ? await this.listModels(root, true) : undefined
 
@@ -2548,7 +2617,7 @@ export class SwarmService {
   private computeStallWarning(
     state: SwarmStateSnapshot,
     members: readonly Pick<SwarmMemberView, 'name' | 'role' | 'state' | 'phase' | 'lastReadSeq' | 'waitSince' | 'wakeMode' | 'isolated'>[],
-    goalActive = false,
+    guard?: Pick<CoordinatorGuardState, 'goalActive' | 'awaitingInitialSpawn' | 'goalStartSeq'>,
   ): string | undefined {
     if (!state.active) return undefined
     const liveMembers = members.filter(m => m.state !== 'killed')
@@ -2557,13 +2626,21 @@ export class SwarmService {
       m.state === 'working' && !(m.waitSince !== undefined && m.wakeMode && m.wakeMode !== 'working')
     if (liveMembers.some(isActivelyWorking)) return undefined
 
+    const awaitingInitialSpawn = guard?.goalActive === true && guard.awaitingInitialSpawn === true
+    const goalStartSeq = guard?.goalActive === true ? guard.goalStartSeq : 0
     const lastNonSystem = [...state.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
-    if (lastNonSystem && lastNonSystem.author === COORDINATOR_NAME && /^\s*\[done\]/i.test(lastNonSystem.content)) {
+    if (
+      lastNonSystem
+      && lastNonSystem.seq > goalStartSeq
+      && lastNonSystem.author === COORDINATOR_NAME
+      && lastNonSystem.kind === 'message'
+      && isCoordinatorDonePost(lastNonSystem.content)
+    ) {
       return undefined
     }
 
     if (liveWorkers.length === 0) {
-      if (goalActive || lastNonSystem) {
+      if (awaitingInitialSpawn) {
         return 'Possible stall: @coordinator is idle with 0 live workers and no [done] summary; spawn worker(s) with swarm({ action: "add", ... }) or post [done] to wrap up.'
       }
       return undefined
@@ -3456,7 +3533,6 @@ export class SwarmService {
 
       if (!didPostExplicitly && text) {
         this.workerPrematureStops.delete(info.id)
-        this.resetCoordinatorNudgeBudget(agent.id)
         const fallbackMention = textMentions.length > 0 ? textMentions : [ownerName]
         const content = textMentions.length > 0
           ? text
@@ -3516,7 +3592,6 @@ export class SwarmService {
       } else if (isPrematureStop) {
         // Worker exhausted continuation nudges with empty output or status-only posts: alert owner so swarm cannot stall silently.
         this.workerPrematureStops.delete(info.id)
-        this.resetCoordinatorNudgeBudget(agent.id)
         const owner = activeMembers.find(m => m.name === ownerName)
         const alertContent = `@${owner?.name ?? COORDINATOR_NAME} Worker @${member.name} stopped repeatedly without posting \`[done]\` or a \`@mention\` handoff. Check its progress, send a follow-up via \`@${member.name}\`, or use \`resume\` / \`replace\`.`
         const post = this.appendBoardPost(agent, {
@@ -3589,16 +3664,34 @@ export class SwarmService {
     const state = this.stateOf(root.session)
     if (!state.active) return
 
-    const guard = this.coordinatorGuards.get(root.id)
-    if (!guard || !guard.goalActive) return
-
     if (parsed.status === 'running') {
-      if (guard.timer !== undefined) {
+      this.coordinatorRunning.add(root.id)
+      const guard = this.coordinatorGuards.get(root.id)
+      if (guard?.timer !== undefined) {
         clearTimeout(guard.timer)
         guard.timer = undefined
       }
       return
     }
+
+    // Coordinator finished a turn: mark any turn-triggering direct board deliveries as read
+    // so already-delivered `@coordinator` updates do not falsely trigger stall warnings/nudges.
+    if (this.coordinatorRunning.delete(root.id)) {
+      const directDelivered = this.deliveredDirectSeqs.get(root.id)
+      if (directDelivered && directDelivered.size > 0) {
+        let maxDelivered = 0
+        for (const seq of directDelivered) {
+          if (seq > maxDelivered) maxDelivered = seq
+        }
+        directDelivered.clear()
+        if (maxDelivered > 0) {
+          this.recordMemberRead(root, COORDINATOR_NAME, maxDelivered)
+        }
+      }
+    }
+
+    const guard = this.coordinatorGuards.get(root.id)
+    if (!guard || !guard.goalActive) return
 
     this.scheduleCoordinatorGuard(root, guard)
   }
@@ -3623,10 +3716,19 @@ export class SwarmService {
     if (!guard || !guard.goalActive) return
 
     const state = this.stateOf(root.session)
-    if (!state.active) return
+    if (!state.active) {
+      this.clearCoordinatorGuard(rootId)
+      return
+    }
 
     const lastNonSystem = [...state.posts].reverse().find(p => p.kind === 'message' || p.kind === 'brief')
-    if (lastNonSystem && lastNonSystem.author === COORDINATOR_NAME && /^\s*\[done\]/i.test(lastNonSystem.content)) {
+    if (
+      lastNonSystem
+      && lastNonSystem.seq > guard.goalStartSeq
+      && lastNonSystem.author === COORDINATOR_NAME
+      && lastNonSystem.kind === 'message'
+      && isCoordinatorDonePost(lastNonSystem.content)
+    ) {
       this.clearCoordinatorGuard(rootId)
       return
     }
@@ -3642,7 +3744,18 @@ export class SwarmService {
     const workingWorkers = liveWorkers.filter(m => this.computeMemberState(m) === 'working')
     if (workingWorkers.length > 0) return
 
-    if (guard.nudgesSent >= this.maxCoordinatorNudges) return
+    // If 0 live workers remain and we are NOT awaiting the initial kickoff spawn (i.e. workers
+    // were already spawned and subsequently all killed), treat the swarm round as finished and
+    // disarm cleanly instead of nudging the coordinator into a post-swarm respawn loop.
+    if (liveWorkers.length === 0 && !guard.awaitingInitialSpawn) {
+      this.clearCoordinatorGuard(rootId)
+      return
+    }
+
+    if (guard.nudgesSent >= this.maxCoordinatorNudges) {
+      this.clearCoordinatorGuard(rootId)
+      return
+    }
     guard.nudgesSent += 1
 
     const failedWorkers = liveWorkers.filter(m => m.phase === 'failed')
@@ -3671,6 +3784,13 @@ export class SwarmService {
     } else if (unreadCoordMentions.length > 0) {
       const seqList = unreadCoordMentions.map(p => `#${p.seq} (@${p.author})`).join(', ')
       nudgeText = `[Swarm Continuation Guard] You ended your turn with 0 working workers and unread mention(s) for \`@coordinator\` (${seqList}). Call \`swarm_read({ since: ${coordLastRead} })\`, process the updates, and dispatch next steps or post \`[done] <summary>\`.`
+    } else if (liveWorkers.every(m => m.doneSeq !== undefined)) {
+      nudgeText = [
+        '[Swarm Continuation Guard] All live workers have reported `[done]` and none are currently running, but no coordinator `[done]` post is on the board.',
+        '- If the user\'s goal is complete: merge/verify any isolated branches, `kill` finished workers if no longer needed, and post `[done] <summary>` (no `@`) via `swarm_post`.',
+        '- If follow-up work is still needed: wake a worker via `swarm_post` with `@<name>` or spawn new worker(s) with `swarm({ action: "add", ... })`.',
+        '(Only stop without acting if you are genuinely blocked waiting for an explicit user answer.)',
+      ].join('\n')
     } else {
       nudgeText = [
         '[Swarm Continuation Guard] You ended your turn with 0 working workers and no `[done]` post on the board. Nothing will wake you up automatically.',

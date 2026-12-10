@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   expandRosterNames,
   extractMentions,
+  isCoordinatorDonePost,
   isDonePost,
   matchesRosterName,
   resolveDispatchTargets,
@@ -87,7 +88,17 @@ describe('@mention extraction & dispatch targets', () => {
     expect(isDonePost('[done] All tests pass.')).toBe(true)
     expect(isDonePost('@coordinator [done] Auth module ready.')).toBe(true)
     expect(isDonePost('@coordinator @reviewer [DONE]: merged.')).toBe(true)
+    expect(isDonePost('**[done]** Auth module ready.')).toBe(true)
+    expect(isDonePost('@coordinator [done]所有测试通过')).toBe(true)
     expect(isDonePost('@coordinator Still working, not [done] yet.')).toBe(false)
+
+    expect(isCoordinatorDonePost('[done] All auth fixes verified.')).toBe(true)
+    expect(isCoordinatorDonePost('**[done]** All auth fixes verified.')).toBe(true)
+    expect(isCoordinatorDonePost('@all [done] Round 1 complete.')).toBe(true)
+    expect(isCoordinatorDonePost('[done]本轮开发已完成')).toBe(true)
+    expect(isCoordinatorDonePost('@coder Please fix auth and post [done]')).toBe(false)
+    expect(isCoordinatorDonePost('@all Please finish and report [done]')).toBe(false)
+    expect(isCoordinatorDonePost('Remember to post [done] when finished.')).toBe(false)
 
     expect(suggestReplacementName('coder', new Set(['coder']))).toBe('coder-2')
     expect(suggestReplacementName('coder', new Set(['coder', 'coder-2']))).toBe('coder-3')

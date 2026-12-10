@@ -1758,4 +1758,196 @@ describe('SwarmService end-to-end integration', () => {
       await rm(externalWsRoot, { recursive: true, force: true })
     }
   })
+
+  it('disarms continuation guard and clears 0-worker stall warning once all spawned workers are killed, preventing post-swarm follow-up loops', async () => {
+    const host = createMockHost({ supportPromptContext: true })
+    await apply(host.ctx, { enableWorkspaces: false })
+    const service = host.getService()!
+    service.coordinatorGuardDelayMs = 10
+    service.maxCoordinatorNudges = 2
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const swarmCmd = host.commands.get('swarm')!
+    const signal = new AbortController().signal
+
+    // 1. Round 1 starts via `/swarm <goal>`, coordinator spawns `coder`, `coder` finishes, coordinator kills `coder`
+    //    and replies to the user WITHOUT posting `[done]` on the board.
+    await swarmCmd.handler({ agent: host.root, rawInput: 'Implement feature A', attachments: [] })
+    expect(host.steered).toHaveLength(1)
+
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    await swarmTool.execute(
+      { action: 'add', name: 'coder', brief: 'Implement feature A and report @coordinator [done].' },
+      { agent: host.root, signal },
+    )
+    const coder = [...host.agents.values()].find(a => a.id.includes('coder'))!
+
+    // Coordinator ends turn while worker is working, then worker reports `[done]` and wakes coordinator
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await postTool.execute({ message: '@coordinator [done] Feature A implemented.' }, { agent: coder, signal })
+
+    // Coordinator runs its wrap-up turn, kills `coder`, and answers user without posting `[done]`
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    await swarmTool.execute({ action: 'kill', name: 'coder' }, { agent: host.root, signal })
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+
+    // Guard MUST disarm cleanly (no `[Swarm Continuation Guard]` steer) and coordinator read cursor advances
+    expect(host.steered).toHaveLength(1)
+    const viewAfterRound1 = await service.getView(host.root)
+    expect(viewAfterRound1.liveWorkers).toBe(0)
+    expect(viewAfterRound1.stallWarning).toBeUndefined()
+    const coordAfterRound1 = viewAfterRound1.members.find(m => m.name === 'coordinator')!
+    expect(coordAfterRound1.lastReadSeq).toBeGreaterThanOrEqual(2)
+
+    const followUpContext = host.getPromptContext(host.root)
+    expect(followUpContext).toContain('Swarm status: idle (0 live workers)')
+    expect(followUpContext).not.toContain('**Stall Warning**:')
+
+    // 2. User asks a follow-up question; coordinator answers directly -> ZERO guard nudges
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(1)
+
+    // 3. Even if coordinator spawns a quick helper during follow-up Q&A and kills it without posting `[done]`,
+    //    returning to 0 live workers disarms cleanly without nudging or looping.
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    await swarmTool.execute(
+      { action: 'add', name: 'checker', brief: 'Inspect config for follow-up question.' },
+      { agent: host.root, signal },
+    )
+    const checker = [...host.agents.values()].find(a => a.id.includes('checker'))!
+    await postTool.execute({ message: '@coordinator [done] Verified config.' }, { agent: checker, signal })
+    await swarmTool.execute({ action: 'kill', name: 'checker' }, { agent: host.root, signal })
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(1)
+
+    // 4. Renaming title post-swarm does NOT re-arm kickoff stall guard
+    await swarmTool.execute({ action: 'title', title: 'Renamed Post-Swarm' }, { agent: host.root, signal })
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(1)
+  })
+
+  it('bounds coordinator guard nudges strictly even when coordinator respawns workers or workers post after a nudge, and disarms without zombie loops', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { enableWorkspaces: false })
+    const service = host.getService()!
+    service.coordinatorGuardDelayMs = 10
+    service.maxCoordinatorNudges = 2
+    const swarmTool = host.tools.get('swarm')!
+    const postTool = host.tools.get('swarm_post')!
+    const swarmCmd = host.commands.get('swarm')!
+    const signal = new AbortController().signal
+
+    await swarmCmd.handler({ agent: host.root, rawInput: 'Build feature B', attachments: [] })
+    expect(host.steered).toHaveLength(1)
+
+    // Spawn `coder`, let it finish (`doneSeq` set), leave it alive (`waiting`) without coordinator `[done]`
+    await swarmTool.execute({ action: 'add', name: 'coder', brief: 'Build B.' }, { agent: host.root, signal })
+    const coder = [...host.agents.values()].find(a => a.id.includes('coder'))!
+    await postTool.execute({ message: '@coordinator [done] Built B.' }, { agent: coder, signal })
+    ;(coder as { status: 'idle' | 'running' }).status = 'idle'
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+
+    // Nudge #1 fires (and prioritizes wrapping up since all live workers are `[done]`)
+    expect(host.steered).toHaveLength(2)
+    const nudge1 = (host.steered[1]!.message as { content: Array<{ text: string }> }).content[0]!.text
+    expect(nudge1).toContain('[Swarm Continuation Guard]')
+    expect(nudge1).toContain('All live workers have reported `[done]`')
+
+    // Coordinator reacts to nudge #1 by spawning another worker `checker-1` (must NOT reset nudge budget!)
+    // and `checker-1` posts `@coordinator [done]` (must NOT reset nudge budget!)
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    await swarmTool.execute({ action: 'add', name: 'checker-1', brief: 'Double-check B.' }, { agent: host.root, signal })
+    const checker1 = [...host.agents.values()].find(a => a.id.includes('checker-1'))!
+    await postTool.execute({ message: '@coordinator [done] Checked B.' }, { agent: checker1, signal })
+    ;(checker1 as { status: 'idle' | 'running' }).status = 'idle'
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+
+    // Nudge #2 fires (budget now 2/2)
+    expect(host.steered).toHaveLength(3)
+
+    // Coordinator spawns yet another worker `checker-2` and still forgets `[done]` -> budget exhausted, guard disarms!
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    await swarmTool.execute({ action: 'add', name: 'checker-2', brief: 'Triple-check B.' }, { agent: host.root, signal })
+    const checker2 = [...host.agents.values()].find(a => a.id.includes('checker-2'))!
+    await postTool.execute({ message: '@coordinator [done] Checked B again.' }, { agent: checker2, signal })
+    ;(checker2 as { status: 'idle' | 'running' }).status = 'idle'
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+
+    // NO 3rd nudge — loop is strictly bounded and guard is disarmed!
+    expect(host.steered).toHaveLength(3)
+
+    // Subsequent user board post or follow-up turn does NOT resurrect the disarmed guard
+    await service.postToBoard(host.root, 'Thanks, quick follow-up question', signal, { isUser: true })
+    ;(host.root as { status: 'idle' | 'running' }).status = 'running'
+    host.emit('agent/status', host.root, 'running')
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(3)
+  })
+
+  it('still catches Round 2 /swarm kickoff stalls after Round 1 [done] and recognizes markdown/@all coordinator [done] posts', async () => {
+    const host = createMockHost()
+    await apply(host.ctx, { enableWorkspaces: false })
+    const service = host.getService()!
+    service.coordinatorGuardDelayMs = 10
+    service.maxCoordinatorNudges = 2
+    const postTool = host.tools.get('swarm_post')!
+    const swarmCmd = host.commands.get('swarm')!
+    const signal = new AbortController().signal
+
+    // Round 1 finishes with markdown-wrapped `**[done]**`
+    await swarmCmd.handler({ agent: host.root, rawInput: 'Round 1 task', attachments: [] })
+    await postTool.execute({ message: '**[done]** Round 1 finished.' }, { agent: host.root, signal })
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(1)
+
+    // Round 2 starts via `/swarm` — Round 1's `[done]` must NOT suppress Round 2's kickoff stall guard
+    await swarmCmd.handler({ agent: host.root, rawInput: 'Round 2 task', attachments: [] })
+    expect(host.steered).toHaveLength(2)
+
+    const round2View = await service.getView(host.root)
+    expect(round2View.stallWarning).toContain('0 live workers')
+
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(3)
+    const round2Guard = (host.steered[2]!.message as { content: Array<{ text: string }> }).content[0]!.text
+    expect(round2Guard).toContain('[Swarm Continuation Guard]')
+    expect(round2Guard).toContain('0 live workers')
+
+    // `@all [done]` clears Round 2's guard cleanly
+    await postTool.execute({ message: '@all [done] Round 2 complete.' }, { agent: host.root, signal })
+    ;(host.root as { status: 'idle' | 'running' }).status = 'idle'
+    host.emit('agent/status', host.root, 'idle')
+    await new Promise(r => setTimeout(r, 30))
+    expect(host.steered).toHaveLength(3)
+  })
 })

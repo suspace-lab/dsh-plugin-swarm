@@ -201,10 +201,19 @@ export function resolveDispatchTargets(
 
 /**
  * Check whether a board post begins with a `[done]` completion marker
- * (optionally preceded by one or more `@mention` tokens, e.g. `@coordinator [done] ...`).
+ * (optionally preceded by one or more `@mention` tokens or markdown emphasis, e.g. `@coordinator [done] ...`).
  */
 export function isDonePost(content: string): boolean {
-  return /^(?:\s*@[a-zA-Z0-9][a-zA-Z0-9_-]{0,23})*\s*\[done\](?:\s|$|[:.,;!?-])/i.test(content)
+  return /^(?:\s*(?:@[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}|[*_~]+))*\s*\[done\](?:$|[\s*_~:.,;!?-]|[^\x00-\x7F])/i.test(content)
+}
+
+/**
+ * Check whether a coordinator board post is a swarm wrap-up `[done]` summary.
+ * Accepts `[done] ...`, markdown-emphasized `**[done]** ...`, and `@all [done] ...`,
+ * while rejecting worker assignments that merely mention `[done]` in instructions.
+ */
+export function isCoordinatorDonePost(content: string): boolean {
+  return /^(?:\s*(?:@all\b|[*_~]+))*\s*\[done\](?:$|[\s*_~:.,;!?-]|[^\x00-\x7F])/i.test(content)
 }
 
 /**
